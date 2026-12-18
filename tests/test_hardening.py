@@ -269,6 +269,31 @@ def test_wsgi_entrypoint_exposes_a_flask_app(monkeypatch):
     assert type(module.app).__name__ == "Flask"
 
 
+def test_wsgi_reports_configuration_errors_instead_of_crashing(monkeypatch):
+    import importlib
+
+    from werkzeug.test import Client
+
+    from app.config import ProductionConfig
+
+    wsgi_module = importlib.import_module("wsgi")
+    try:
+        monkeypatch.setenv("FLASK_ENV", "production")
+        monkeypatch.setattr(ProductionConfig, "SECRET_KEY", None)
+        monkeypatch.setattr(ProductionConfig, "JWT_SECRET_KEY", None)
+        broken = importlib.reload(wsgi_module)
+        response = Client(broken.app).get("/api/v1/health")
+        text = response.get_data(as_text=True)
+        assert response.status_code == 500
+        assert "not configured correctly" in text
+        assert "SECRET_KEY" in text
+        assert response.headers["Cache-Control"] == "no-store"
+    finally:
+        monkeypatch.undo()
+        monkeypatch.setenv("FLASK_ENV", "testing")
+        importlib.reload(wsgi_module)
+
+
 def test_access_token_for_missing_user_is_rejected(app, client):
     token = token_service._encode(
         {"sub": "99999", "type": token_service.TOKEN_TYPE_ACCESS}, timedelta(minutes=5)

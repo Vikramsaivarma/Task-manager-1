@@ -85,7 +85,7 @@ python-dotenv). `.env` is git-ignored; `.env.example` is the committed template.
 | `FLASK_ENV` | no | `development` | `development`, `testing`, or `production` |
 | `SECRET_KEY` | **yes** | — | Flask secret (sessions/signing). ≥32 random bytes |
 | `JWT_SECRET_KEY` | **yes** | — | HS256 signing key for JWTs. ≥32 random bytes, different from `SECRET_KEY` |
-| `DATABASE_URL` | no | `sqlite:///taskmanager.db` | SQLAlchemy URL. Postgres: `postgresql+psycopg://user:pass@host:5432/db` |
+| `DATABASE_URL` | no | `sqlite:///taskmanager.db` | SQLAlchemy URL. Postgres: `postgresql+psycopg://user:pass@host:5432/db`; plain `postgresql://` / `postgres://` URIs are normalised to the psycopg 3 driver. Production rejects missing/SQLite URLs |
 | `JWT_ACCESS_TOKEN_MINUTES` | no | `15` | Access token lifetime (minutes) |
 | `JWT_REFRESH_TOKEN_DAYS` | no | `7` | Refresh token lifetime (days) |
 | `AUTH_RATE_LIMIT` | no | `5 per minute` | Rate limit for `/auth/register` and `/auth/login` (per IP) |
@@ -106,7 +106,7 @@ and `Referrer-Policy: strict-origin-when-cross-origin`.
 ## 3. Running tests and linting
 
 ```bash
-uv run pytest                 # 168 tests + coverage report (gate ≥ 80%, currently ~99.9%)
+uv run pytest                 # 177 tests + coverage report (gate ≥ 80%, currently ~99.9%)
 uv run pytest tests/test_auth.py -k login   # run one file / filter
 uv run ruff check .           # lint
 uv run ruff format .          # format
@@ -183,8 +183,15 @@ whole Flask app as one Python Function (no build command needed; `.python-versio
 Vercel-specific behaviour:
 - **PostgreSQL is required.** The serverless filesystem is ephemeral/read-only, so the
   production config refuses to start when `DATABASE_URL` is missing or points to SQLite.
-- Missing/placeholder secrets (or `SECRET_KEY == JWT_SECRET_KEY`) fail fast at startup
-  with an error naming the variable — check Vercel **Runtime Logs** if a request 500s.
+- **Paste the Supabase URI as-is.** `postgresql://...` and `postgres://...` are rewritten
+  automatically to `postgresql+psycopg://...` (the psycopg 3 driver this app ships), so
+  the raw connection string from the Supabase dashboard works.
+- **Self-diagnosing config errors.** Missing/placeholder/identical secrets or an invalid
+  `DATABASE_URL` don't produce an opaque crash: every request returns a plain-text 500
+  page starting with `Task Manager is not configured correctly:` followed by the exact
+  variable to fix (variable names only, never secret values). Fix the Vercel env var and
+  redeploy. If instead Vercel itself shows `FUNCTION_INVOCATION_FAILED` / "A server error
+  has occurred", open Vercel → Deployments → Functions/Runtime logs for the traceback.
 - `wsgi.py` defaults to the production config when `FLASK_ENV` is not set; locally it
   still reads `FLASK_ENV` from `.env` (usually `development`).
 - In production `ProxyFix` trusts one hop of `X-Forwarded-*` headers, so behind Vercel's
@@ -455,7 +462,7 @@ Tests keep using in-memory SQLite regardless of `DATABASE_URL`.
 | 6 | ✅ done | Server-rendered web UI: modern light theme, dashboard, quick-add, Kanban board |
 | 7 | ✅ done | Hardening iteration: lazy-load fix, Docker boot fix, update whitelist, 129 tests / 99% coverage, `ARCHITECTURE_AND_DEVELOPMENT.txt` |
 | 8 | ✅ done | Five check passes: JWT subject validation, timing-safe login, registration race → 409, security headers, API body/param guards, board/JS fixes, enforced coverage gate, compose healthchecks (156 tests / 99.9%) |
-| 9 | ✅ done | Vercel/serverless deploy: root `wsgi.py` + `[tool.vercel]` entrypoint, production requires PostgreSQL `DATABASE_URL`, `ProxyFix` behind trusted proxies, Vercel env-var guide (168 tests / 99.9%) |
+| 9 | ✅ done | Vercel/serverless deploy: root `wsgi.py` + `[tool.vercel]` entrypoint, production requires PostgreSQL `DATABASE_URL` (accepts `postgres://` / `postgresql://` URIs), self-diagnosing config errors, `ProxyFix` behind trusted proxies (177 tests / 99.9%) |
 
 Remaining before March 2027 (suggested, not yet scoped):
 - CI pipeline (run pytest + ruff on push)

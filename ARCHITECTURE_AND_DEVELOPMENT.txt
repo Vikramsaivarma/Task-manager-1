@@ -3,10 +3,10 @@
 ================================================================================
 Project     : Task Manager API & Web UI
 Repository  : https://github.com/Vikramsaivarma/Task-manager-1
-Version     : 1.2 (after iteration 8: Vercel/serverless deployment support)
+Version     : 1.3 (after iteration 8: Vercel/serverless deployment support + live diagnosis)
 Date        : 2026-12-18
 Stack       : Python 3.12 / Flask / SQLAlchemy / PostgreSQL / Jinja2 / JWT
-Status      : Feature-complete backend + server-rendered web UI, 168 tests, 99.9% coverage
+Status      : Feature-complete backend + server-rendered web UI, 177 tests, 99.9% coverage
 
 CONTENTS
  1. Project overview & goals
@@ -56,7 +56,7 @@ Web UI requirements (added during earlier iterations)
   - Friendly HTML error pages for browsers, standard JSON envelope for the API.
 
 Quality requirements
-  - Tests with >= 80% coverage, enforced by the coverage gate (168 tests, 99.9%).
+  - Tests with >= 80% coverage, enforced by the coverage gate (177 tests, 99.9%).
   - Ruff lint + format clean; pre-commit hook available.
   - Dockerfile + docker-compose (web + PostgreSQL 16).
   - Secrets only in environment variables; .env is git-ignored.
@@ -411,7 +411,17 @@ Open redirect protection
 Secrets
   - .env is git-ignored (.env.* ignored except .env.example). Only placeholders live
     in .env.example and documentation.
-  - BaseConfig.check_required_secrets() raises RuntimeError when SECRET_KEY or
+  - Configuration errors raise ConfigError (a RuntimeError subclass; message names
+    variables, never values). Production also validates DATABASE_URL with SQLAlchemy
+    make_url: it must be parseable and use the postgresql backend.
+  - wsgi.py catches ConfigError and exposes a tiny WSGI app that answers every request
+    with a plain-text 500 ("Task Manager is not configured correctly: <message>",
+    Cache-Control: no-store) instead of Vercel's opaque FUNCTION_INVOCATION_FAILED.
+    A misconfigured deployment is therefore self-diagnosing from the browser.
+  - Database URL normalisation: _database_url_from_env() strips whitespace/quotes and
+    rewrites postgres:// and postgresql:// to postgresql+psycopg:// (only psycopg 3 is
+    installed; raw dashboard URIs would otherwise fail or look for psycopg2 at connect).
+  - BaseConfig.check_required_secrets() raises ConfigError when SECRET_KEY or
     JWT_SECRET_KEY is missing or starts with a known placeholder ("change-me",
     "replace-with"; plus "dev-only", "test-" when FLASK_ENV=production).
   - ProductionConfig additionally refuses to start when SECRET_KEY == JWT_SECRET_KEY
@@ -446,7 +456,10 @@ Variable                    Required  Default                  Description
 FLASK_ENV                   no        development              development | testing | production
 SECRET_KEY                  YES       -                        Flask secret, >=32 random bytes
 JWT_SECRET_KEY              YES       -                        JWT signing key, different from SECRET_KEY
-DATABASE_URL                no        sqlite:///taskmanager.db SQLAlchemy URL; Postgres/Supabase supported
+DATABASE_URL                no        sqlite:///taskmanager.db SQLAlchemy URL; Postgres/Supabase supported.
+                                                             postgres:// and postgresql:// are rewritten to
+                                                             postgresql+psycopg:// (psycopg 3); blank -> SQLite;
+                                                             production requires a parseable PostgreSQL URL
 JWT_ACCESS_TOKEN_MINUTES    no        15                       Access token lifetime
 JWT_REFRESH_TOKEN_DAYS      no        7                        Refresh token lifetime
 AUTH_RATE_LIMIT             no        5 per minute             Limit for auth register/login
@@ -675,10 +688,11 @@ Test files
                              page-beyond-end, board truncation note, empty board, auth input
                              maxlength, static assets, LOG_LEVEL fallback, model repr/no-context
                              hash method, deleted-user token, ProxyFix wrapping toggle,
-                             wsgi.py entrypoint exposing a Flask app
+                             wsgi.py entrypoint exposing a Flask app, and wsgi.py's
+                             self-diagnosing 500 WSGI fallback on ConfigError
 
 Latest results (iteration 8)
-  Tests    : 168 passed
+  Tests    : 177 passed
   Coverage : 99.91% overall (every module 100% except one defensive branch in pages.py,
              _user_from_access returning None); gate enforced by [tool.coverage.report]
              fail_under = 80 in pyproject.toml
@@ -687,8 +701,10 @@ Latest results (iteration 8)
              migrations applied on start; gunicorn 2 workers; 19/19 HTTP smoke checks pass
   Vercel   : wsgi.py + [tool.vercel] entrypoint = "wsgi:app"; verified locally that
              FLASK_ENV=testing -> app.testing True, .env development -> DEBUG True,
-             FLASK_ENV=production -> DEBUG=False + ProxyFix + trust headers, and
-             production + sqlite DATABASE_URL fails fast with the PostgreSQL error
+             FLASK_ENV=production -> DEBUG=False + ProxyFix + trust headers,
+             postgres:// DATABASE_URL -> normalised to postgresql+psycopg://,
+             production + sqlite DATABASE_URL fails fast with the PostgreSQL error, and
+             missing secrets -> self-diagnosing 500 text page naming the variables
 
 Quality gates before every push
   [ ] uv run ruff check .        -> no issues
@@ -763,9 +779,18 @@ Vercel / serverless deployment (added in iteration 8)
     uv run flask --app wsgi db upgrade
   against the target database. Static assets under /static are served by the function.
   Tests: wsgi entrypoint import (FLASK_ENV=testing), ProxyFix wrapping toggle, _env_flag
-  parsing, production SQLite rejection (4 cases), production accepts secrets + Postgres.
+  parsing, production SQLite rejection (4 cases), production accepts secrets + Postgres,
+  DATABASE_URL normalisation (postgres:// / postgresql:// / quoted / blank -> SQLite),
+  production rejects non-postgres or unparseable URLs, self-diagnosing wsgi 500 fallback.
   Local verification: FLASK_ENV=production import -> DEBUG=False, TRUST_PROXY=True,
-  wsgi_app class ProxyFix; sqlite DATABASE_URL -> RuntimeError naming PostgreSQL.
+  wsgi_app class ProxyFix; postgres:// URL -> postgresql+psycopg; sqlite DATABASE_URL ->
+  RuntimeError naming PostgreSQL; no env vars -> WSGI 500 text listing missing variables.
+  Live check: the first Vercel deployment answered FUNCTION_INVOCATION_FAILED (generic
+  Vercel 500) on every route, including /api/v1/health and /static - i.e. the function
+  crashed at import, before routing. That means the environment is incomplete (missing
+  or invalid SECRET_KEY / JWT_SECRET_KEY / DATABASE_URL, or a postgres:// URL), or the
+  Vercel env vars were not set/redeployed. The self-diagnosing fallback + URL
+  normalisation above turn this into an actionable message on the deployed URL itself.
   Note: Vercel rebuilt the OLD commit (8d8ae26) because the newer changes had not been
   pushed yet; the fix is pushed on main so Vercel's Git integration picks it up.
 
@@ -923,10 +948,19 @@ ITERATION 8 - Vercel / serverless deployment support
         (x_for/x_proto/x_host/x_port = 1); _env_flag() helper; .vercel/ git-ignored.
     D3  Added 12 tests (wsgi entrypoint, ProxyFix toggle, _env_flag parsing, production
         SQLite rejection) and README + architecture Vercel guides. 168 tests / 99.9%.
+    D4  Live check of https://task-manager-1-eosin.vercel.app returned 500
+        FUNCTION_INVOCATION_FAILED on every route (/api/v1/health, /login, /, /docs/,
+        /static/*) -> the function failed at import. Likely incomplete Vercel env vars.
+        Made failures self-diagnosing: ConfigError (RuntimeError subclass) for config
+        checks; ProductionConfig validates DATABASE_URL via make_url (parseable,
+        postgresql backend); _database_url_from_env() rewrites postgres:// and
+        postgresql:// to postgresql+psycopg://; wsgi.py catches ConfigError and serves a
+        plain-text 500 naming the variable to fix (secrets never echoed), so the live
+        URL now reports the exact misconfiguration. 9 more tests (177 total).
   Verification
-    ruff clean (37 files); pytest 168 passed at 99.91%; Docker rebuilt, db + web healthy,
-    19/19 smoke checks pass; wsgi.py imported under testing/development/production and
-    with a SQLite URL (correct fail-fast error).
+    ruff clean (37 files); pytest 177 passed at 99.91%; Docker rebuilt, db + web healthy,
+    19/19 smoke checks pass; wsgi.py imported under testing/development/production,
+    with postgres:// and sqlite URLs, and with missing env vars (diagnostic WSGI app).
 
 Next iterations (candidates)
   - CI pipeline (GitHub Actions: ruff check, ruff format --check, pytest on every push),

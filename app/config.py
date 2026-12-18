@@ -5,7 +5,15 @@ from __future__ import annotations
 import os
 from datetime import timedelta
 
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
+
 _TRUTHY = {"1", "true", "yes", "on"}
+DEFAULT_DATABASE_URL = "sqlite:///taskmanager.db"
+
+
+class ConfigError(RuntimeError):
+    """Invalid/missing configuration. Messages name variables only, never values."""
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -16,11 +24,28 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in _TRUTHY
 
 
+def _database_url_from_env() -> str:
+    """DATABASE_URL normalised for SQLAlchemy + psycopg 3.
+
+    Hosting dashboards (Supabase, Heroku, Render) commonly hand out URIs starting
+    with ``postgres://`` or ``postgresql://``; both are rewritten to the
+    ``postgresql+psycopg://`` driver this project ships. Blank/unset falls back
+    to the development SQLite file; production rejects SQLite explicitly.
+    """
+    raw = (os.environ.get("DATABASE_URL") or "").strip().strip("\"'")
+    if not raw:
+        return DEFAULT_DATABASE_URL
+    for prefix in ("postgres://", "postgresql://"):
+        if raw.startswith(prefix):
+            return "postgresql+psycopg://" + raw[len(prefix) :]
+    return raw
+
+
 class BaseConfig:
     """Shared settings for all environments. Secrets come from env vars only."""
 
     SECRET_KEY = os.environ.get("SECRET_KEY")
-    SQLALCHEMY_DATABASE_URI = os.environ.get("DATABASE_URL", "sqlite:///taskmanager.db")
+    SQLALCHEMY_DATABASE_URI = _database_url_from_env()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 
     JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
@@ -42,7 +67,7 @@ class BaseConfig:
 
     @classmethod
     def check_required_secrets(cls) -> None:
-        """Fail fast when a required secret is missing or still a placeholder."""
+        """Fail fast when required secrets/configuration are missing or unsafe."""
         rejected = ("change-me", "replace-with")
         if cls is ProductionConfig:
             rejected += ("dev-only", "test-")
@@ -52,20 +77,31 @@ class BaseConfig:
             if not getattr(cls, name) or str(getattr(cls, name)).startswith(rejected)
         ]
         if missing:
-            raise RuntimeError(
+            raise ConfigError(
                 f"Missing required environment variables: {', '.join(missing)}. "
                 "Set them in your .env (see .env.example)."
             )
         if cls is ProductionConfig:
             if cls.SECRET_KEY == cls.JWT_SECRET_KEY:
-                raise RuntimeError(
+                raise ConfigError(
                     "SECRET_KEY and JWT_SECRET_KEY must be different values (see .env.example)."
                 )
             database_url = str(cls.SQLALCHEMY_DATABASE_URI or "")
             if not database_url or database_url.startswith("sqlite"):
-                raise RuntimeError(
+                raise ConfigError(
                     "Production requires DATABASE_URL pointing to PostgreSQL "
                     "(SQLite is development-only; see .env.example)."
+                )
+            try:
+                backend = make_url(database_url).get_backend_name()
+            except (ArgumentError, ValueError) as exc:
+                raise ConfigError(
+                    "DATABASE_URL is not a valid database URL. Expected a PostgreSQL URI "
+                    "such as postgresql+psycopg://user:password@host:5432/dbname."
+                ) from exc
+            if backend != "postgresql":
+                raise ConfigError(
+                    "Production requires a PostgreSQL DATABASE_URL (see .env.example)."
                 )
 
 
@@ -101,5 +137,5 @@ def get_config(name: str | None = None) -> type[BaseConfig]:
     """Resolve a config class from the FLASK_ENV environment variable."""
     env = (name or os.environ.get("FLASK_ENV", "development")).lower()
     if env not in CONFIG_MAP:
-        raise RuntimeError(f"Unknown FLASK_ENV '{env}'. Expected one of: {', '.join(CONFIG_MAP)}")
+        raise ConfigError(f"Unknown FLASK_ENV '{env}'. Expected one of: {', '.join(CONFIG_MAP)}")
     return CONFIG_MAP[env]
