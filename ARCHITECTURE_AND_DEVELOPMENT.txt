@@ -1,0 +1,798 @@
+================================================================================
+ TASK MANAGER - SOFTWARE ARCHITECTURE & DEVELOPMENT GUIDE
+================================================================================
+Project     : Task Manager API & Web UI
+Repository  : https://github.com/Vikramsaivarma/Task-manager-1
+Version     : 1.0 (after iteration 2 of the spiral development cycle)
+Date        : 2026-12-18
+Stack       : Python 3.12 / Flask / SQLAlchemy / PostgreSQL / Jinja2 / JWT
+Status      : Feature-complete backend + server-rendered web UI, 129 tests, 99% coverage
+
+CONTENTS
+ 1. Project overview & goals
+ 2. Technology stack
+ 3. Architecture at a glance
+ 4. Layered architecture
+ 5. Request lifecycle
+ 6. Data model
+ 7. REST API reference
+ 8. Web UI routes
+ 9. Authentication, sessions & security
+10. Configuration & environment variables
+11. Error handling model
+12. Template filters & front-end behaviour
+13. Project structure
+14. Development guide
+15. Testing strategy & quality gates
+16. Docker & deployment
+17. Spiral development log (iteration history)
+18. Known limitations & roadmap
+19. Maintenance checklist
+
+================================================================================
+1. PROJECT OVERVIEW & GOALS
+================================================================================
+A personal task manager delivered as TWO surfaces over ONE shared backend:
+
+  a) REST API  (/api/v1/..., Bearer JWT) documented with Swagger/OpenAPI at /docs/.
+  b) Web UI    (/..., server-rendered Jinja2 pages, HttpOnly cookie JWT)
+
+Both surfaces call the same service layer, so validation, ownership rules and
+business logic can never drift apart.
+
+Functional requirements
+  - Register / login with unique username and unique email.
+  - JWT access token (15 min) + refresh token (7 days).
+  - Own-tasks-only CRUD: title, description, status, priority, due date.
+  - Filters (status, priority, overdue), sorting, pagination, derived overdue flag.
+  - Soft delete (rows are retained with deleted_at set; never hard-deleted).
+  - A foreign task id returns 404 exactly like a missing id (no probing).
+
+Web UI requirements (added during earlier iterations)
+  - Modern light theme, top glass navbar, toasts, micro-interactions.
+  - Dashboard with stats, quick-add task box, filter bar, list view.
+  - Kanban board view (To do / In progress / Done) with drag & drop and
+    no-JS move buttons; List <-> Board toggle.
+  - Friendly HTML error pages for browsers, standard JSON envelope for the API.
+
+Quality requirements
+  - Tests with >= 80% coverage (currently 129 tests, 99%).
+  - Ruff lint + format clean; pre-commit hook available.
+  - Dockerfile + docker-compose (web + PostgreSQL 16).
+  - Secrets only in environment variables; .env is git-ignored.
+  - Thin HTTP handlers, business logic in a service layer, ORM only.
+  - Validated input (Marshmallow) and one unified error envelope.
+
+================================================================================
+2. TECHNOLOGY STACK
+================================================================================
+Layer             Component                         Notes
+----------------  --------------------------------  ------------------------------------------
+Language          Python 3.12                       pinned via .python-version
+Package manager   uv                                uv.lock pins exact versions; uv==0.12.1 in Docker
+Web framework     Flask                             app factory pattern: create_app(name)
+ORM               Flask-SQLAlchemy (SQLAlchemy 2.x) ORM only, no raw SQL
+Migrations        Flask-Migrate (Alembic)            initial migration in migrations/versions/
+Database          SQLite (dev/tests) / PostgreSQL   prod: PostgreSQL 16 or Supabase pooler
+Validation        Marshmallow                       schemas in app/schemas/
+Serialization     Marshmallow                       dump/load, custom UTCDateTime field
+Auth tokens       PyJWT (HS256)                     access + refresh token types
+Password hashing  Werkzeug PBKDF2-SHA256             per-password salt, never plain text
+Rate limiting     Flask-Limiter                     AUTH_RATE_LIMIT, memory:// or Redis URI
+API docs          flasgger (Swagger UI)             /docs/ and /apispec.json
+Templating        Jinja2 (built into Flask)         templates/ + static/css, static/js
+Front-end         Vanilla CSS + JS                  no build step, no npm dependencies
+WSGI server       Gunicorn (2 workers)              used in the Docker image
+Config            python-dotenv + Config classes    .env loaded before config import
+Testing           pytest + pytest-cov               in-memory SQLite per test, fresh app
+Lint / format     Ruff                              pre-commit hook configured
+Containers        Docker + Docker Compose           web (python:3.12-slim) + db (postgres:16-alpine)
+
+================================================================================
+3. ARCHITECTURE AT A GLANCE
+================================================================================
+                       +--------------------------------------+
+  Browser (UI)  --->   |  pages blueprint  (HTML + cookies)   | --+
+                       |  /, /login, /tasks, /tasks/board ... |   |
+                       +--------------------------------------+   |
+                                                                  v
+  API client    --->   +--------------------------------------+  Service layer
+  curl / Swagger --->  |  auth / users / tasks / health /api  |  auth_service
+                       |  JSON + Bearer JWT, error envelopes  |  task_service
+                       +--------------------------------------+  token_service
+                                      |                            |
+                                      v                            v
+                       +--------------------------------------+
+                       |  Flask extensions: SQLAlchemy,       |
+                       |  Flask-Migrate, Flask-Limiter        |
+                       +--------------------------------------+
+                                      |
+                                      v
+                       +--------------------------------------+
+                       |  Models: User, Task (+ enums)         |
+                       |  SQLite (dev/test) | PostgreSQL (prod)|
+                       +--------------------------------------+
+
+Cross-cutting:
+  - create_app() wires extensions, blueprints, template filters, error handlers.
+  - security.login_required protects API routes (Authorization: Bearer <access>).
+  - pages.login_required protects web pages (cookies -> g.current_user).
+  - All error paths flow through _respond(): HTML error page for non-/api/ paths,
+    JSON envelope {"error": {code, message, details?}} for /api/ paths.
+
+Design principles
+  - Thin HTTP handlers: blueprints only parse input, call a service, shape a response.
+  - One business core: API and web UI share auth_service / task_service.
+  - Explicit domain exceptions (app/exceptions.py) translated centrally in create_app().
+  - Fail fast at startup if required secrets are missing or placeholders.
+  - Defense in depth: schemas validate input, services whitelist update fields,
+    queries always filter by user_id + deleted_at IS NULL.
+
+================================================================================
+4. LAYERED ARCHITECTURE
+================================================================================
+4.1 Presentation layer (HTTP)
+  app/blueprints/auth.py     POST /api/v1/auth/register|login|refresh
+  app/blueprints/users.py    GET  /api/v1/me
+  app/blueprints/tasks.py    GET|POST /api/v1/tasks, GET|PATCH|DELETE /api/v1/tasks/<id>
+  app/blueprints/health.py   GET  /api/v1/health
+  app/blueprints/pages.py    Server-rendered web UI (cookies, PRG redirects, flash toasts)
+  Responsibilities: parse request (JSON/form/query), invoke schemas + services,
+  pick status code, render template or JSON. No business rules here.
+
+4.2 Service layer (business logic)
+  app/services/auth_service.py
+    register_user(data)        lowercases email, enforces unique email + username, hashes password
+    authenticate(email, pwd)   constant-shape lookup + check_password; returns User | None
+    issue_tokens(user)         builds access + refresh pair and expires_in
+    refresh_access_token(tok)  verifies refresh token + user exists, mints a new access token
+  app/services/token_service.py
+    create_access_token / create_refresh_token (HS256, claims: sub, type, iat, exp)
+    decode_token(token, expected_type) rejects expired / malformed / wrong-type tokens
+  app/services/task_service.py
+    get_task_or_404(user, id)  ownership + not-deleted guard (404 otherwise)
+    create_task / update_task (field whitelist) / delete_task (soft delete)
+    list_tasks(user, *, status, priority, overdue, sort, page, per_page) -> Pagination
+    stats(user)                total / todo / in_progress / done / overdue counters
+    Sorting: created_at, updated_at, due_date, priority (optional "-" descending);
+    priority rank uses SQL CASE (urgent highest when ascending, as documented).
+    Overdue (derived, never stored): due_date IS NOT NULL AND due_date < now(UTC)
+    AND status != done.  overdue=False gives the complement (no date, future, done).
+
+4.3 Domain / model layer
+  app/models/user.py   User: id, username (80, unique, indexed), email (255, unique,
+                       indexed), password_hash, created_at, updated_at, tasks relationship
+                       (default lazy loading - tasks are not fetched with every user load).
+  app/models/task.py   Task: id, user_id (FK, indexed), title, description, status, priority,
+                       due_date, created_at, updated_at, deleted_at, is_deleted, is_overdue.
+                       Enums: Status {todo, in_progress, done},
+                              Priority {low, medium, high, urgent}.
+
+4.4 Validation layer (Marshmallow)
+  app/schemas/auth.py    RegisterSchema, LoginSchema, RefreshSchema
+  app/schemas/task.py    TaskCreateSchema, TaskUpdateSchema, TaskReadSchema, SORT_CHOICES
+  app/schemas/user.py    UserSchema (never exposes password_hash)
+  app/schemas/fields.py  UTCDateTime: parses ISO datetimes, normalises naive -> UTC aware
+  Unknown fields are rejected by default; lengths: username 3-80, password 8-128,
+  title 1-200, description <= 5000, per_page 1-100.
+
+4.5 Infrastructure layer
+  app/__init__.py    create_app(): load_dotenv, config, extensions, Swagger, blueprints,
+                     template filters, error handlers.
+  app/config.py      BaseConfig + DevelopmentConfig / TestingConfig / ProductionConfig,
+                     get_config(name), check_required_secrets() fail-fast validation.
+  app/extensions.py  db (SQLAlchemy), migrate (Migrate), limiter (Limiter).
+  app/exceptions.py  ServiceError(500) -> ConflictError(409), AuthenticationError(401),
+                     InvalidTokenError(401), NotFoundError(404), BadRequestError(400).
+  app/http.py        error_response(): builds the standard JSON envelope.
+  app/security.py    login_required decorator for API routes (Bearer JWT -> g.current_user).
+
+================================================================================
+5. REQUEST LIFECYCLE
+================================================================================
+5.1 API request (e.g. GET /api/v1/tasks with Bearer token)
+  1. Flask-Limiter checks the rate limit (auth register/login only).
+  2. login_required extracts the Bearer token, token_service.decode_token verifies
+     signature, expiry and type == "access", loads the User (401 invalid_token if
+     anything fails or the subject no longer exists) and stores it on g.current_user.
+  3. Blueprint handler parses query/body, runs the Marshmallow schema, calls the service.
+  4. Service executes ORM queries scoped to user.id; returns a model or raises a
+     ServiceError subclass.
+  5. Handler returns jsonify(...) with 200/201.
+  6. On any exception, the registered error handlers in create_app() convert it to
+     the unified JSON envelope with the matching status code.
+  Request-scoped sessions are removed automatically by Flask-SQLAlchemy.
+
+5.2 Web page request
+  1. pages_bp.before_request (_load_current_user) runs for every pages URL:
+       - tries tm_access_token cookie -> decodes -> g.current_user
+       - if missing/invalid/expired and tm_refresh_token exists -> rotates the access
+         token, keeps the refresh cookie, and attaches Set-Cookie via after_this_request
+       - if nothing is usable -> expires stale cookies on the response
+  2. @pages.login_required (cookie auth) redirects anonymous visitors to /login?next=<path>
+     with a flash message "Please log in to continue.".
+  3. Views follow POST-Redirect-GET with flash("...", "success"|"error"). base.html renders
+     queued flashes as dismissible animated toasts; app.js auto-dismisses them.
+  4. Non-/api/ errors render templates/errors/error.html via _respond().
+
+5.3 Quick-add from the dashboard
+  - The quick-add form on /tasks posts to /tasks/new with hidden next=<current list URL>.
+  - On success: task created, flash success, redirect back to next.
+  - On validation error: errors are joined into one flash error, redirect back to next,
+    so the toast appears on the dashboard and the user does not lose context.
+  - Full form (/tasks/new without next): errors re-render the form inline.
+
+5.4 Kanban move
+  - POST /tasks/<id>/move with form fields status + next (safe local URL).
+  - Invalid status or foreign/missing task -> flash error, redirect to next.
+  - app.js adds native HTML5 drag & drop between columns; the arrow buttons in each
+    card are the no-JS/touch fallback and submit the same endpoint.
+
+================================================================================
+6. DATA MODEL
+================================================================================
+users
+  id             INTEGER PK
+  username       VARCHAR(80)  NOT NULL UNIQUE INDEX
+  email          VARCHAR(255) NOT NULL UNIQUE INDEX   (stored lower-cased)
+  password_hash  VARCHAR(255) NOT NULL                (PBKDF2-SHA256, salted)
+  created_at     TIMESTAMPTZ  NOT NULL DEFAULT now(UTC)
+  updated_at     TIMESTAMPTZ  NOT NULL DEFAULT now(UTC), on update now(UTC)
+
+tasks
+  id             INTEGER PK
+  user_id        INTEGER NOT NULL FK -> users.id (indexed)
+  title          VARCHAR(200) NOT NULL
+  description    TEXT NULL
+  status         VARCHAR/ENUM(todo|in_progress|done) NOT NULL DEFAULT todo
+  priority       VARCHAR/ENUM(low|medium|high|urgent) NOT NULL DEFAULT medium
+  due_date       TIMESTAMPTZ NULL
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(UTC)
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(UTC), on update now(UTC)
+  deleted_at     TIMESTAMPTZ NULL   (soft-delete marker; non-null = deleted)
+
+Relationships
+  User 1 --- N Task    (Task.owner / User.tasks; default lazy loading)
+
+Migration
+  migrations/versions/c4b029d377f3_initial_schema_users_and_tasks.py
+  Status/Priority are stored as non-native enum columns with CHECK constraints
+  so both SQLite and PostgreSQL enforce the allowed values.
+
+================================================================================
+7. REST API REFERENCE
+================================================================================
+Base URL (local): http://127.0.0.1:5000
+All endpoints are prefixed with /api/v1. JSON in, JSON out.
+
+Auth (no token required)
+  GET  /api/v1/health
+       200 {"status": "ok"}
+  POST /api/v1/auth/register        (rate limited: AUTH_RATE_LIMIT, default 5/min/IP)
+       body {username, email, password}
+       201 public user | 409 conflict | 422 validation | 429 rate limit
+  POST /api/v1/auth/login           (rate limited)
+       body {email, password}
+       200 {access_token, refresh_token, token_type: "Bearer", expires_in}
+       | 401 invalid_credentials | 422 | 429
+  POST /api/v1/auth/refresh
+       body {refresh_token}
+       200 {access_token, token_type: "Bearer", expires_in}
+       | 401 invalid_token (expired/tampered/wrong type/user gone) | 422
+
+Protected (Authorization: Bearer <access_token>)
+  GET    /api/v1/me
+         200 public user | 401
+  GET    /api/v1/tasks
+         query: page (>=1, default 1), per_page (1..100, default 20),
+                status (todo|in_progress|done),
+                priority (low|medium|high|urgent),
+                overdue (true|false),
+                sort (created_at|updated_at|due_date|priority, prefix "-" = descending;
+                      default -created_at)
+         200 {items: [Task], page, per_page, pages, total, has_prev, has_next}
+  POST   /api/v1/tasks
+         body {title, description?, status?, priority?, due_date?}
+         201 Task | 422 validation
+  GET    /api/v1/tasks/<id>
+         200 Task | 404 not_found (missing, deleted, or another user's)
+  PATCH  /api/v1/tasks/<id>
+         body: any subset of {title, description, status, priority, due_date};
+         unknown fields rejected by the schema.
+         200 Task | 400/404/422
+  DELETE /api/v1/tasks/<id>
+         soft delete (sets deleted_at)
+         204 empty | 404 (missing, deleted, or another user's)
+
+Task representation
+  {id, title, description, status, priority, due_date, is_overdue,
+   created_at, updated_at}   (is_overdue is computed, never stored)
+
+Interactive documentation
+  Swagger UI : GET /docs/
+  OpenAPI    : GET /apispec.json
+
+================================================================================
+8. WEB UI ROUTES
+================================================================================
+Route                              Method(s)   Purpose
+---------------------------------  ----------  ---------------------------------------------
+/                                  GET         Redirect: /tasks if logged in else /login
+/login                             GET, POST   Login form / credential check (rate limited POST)
+/register                          GET, POST   Registration form / account creation (limited POST)
+/logout                            POST        Clear auth cookies, redirect to /login
+/tasks                             GET         Dashboard: stats, quick-add, filters, list view
+/tasks/board                       GET         Kanban board (same filters; up to 100 tasks, note if more)
+/tasks/new                         GET, POST   New task form / create (quick-add uses hidden next)
+/tasks/<id>/edit                   GET, POST   Prefilled edit form / update (404 HTML page if foreign/missing)
+/tasks/<id>/toggle                 POST        One-click done <-> todo from the dashboard
+/tasks/<id>/move                   POST        Change status (board drag & drop / arrows) + next redirect
+/tasks/<id>/delete                 POST        Soft delete from the dashboard
+/docs/, /apispec.json              GET         Swagger UI / OpenAPI spec
+
+Query parameters for /tasks and /tasks/board
+  status, priority, overdue (true|false), sort, page
+  Invalid values are ignored and fall back to defaults; the URL keeps only
+  non-default filters via _filter_args().
+  Shared helpers in pages.py: _parse_filters(), _filter_args(), _has_active_filters(),
+  _page_links() (numbered pills with ellipsis window around the current page),
+  _safe_next() (only local absolute paths: must start with "/", but not "//" or "/\",
+  and contain no backslash).
+
+Templates
+  base.html                 Layout: Inter font, glass navbar, flash toasts, footer, static JS.
+  auth/login.html           Login card, inline errors, preserves next in the form action.
+  auth/register.html        Registration card, inline errors.
+  tasks/list.html           Stats cards, quick-add box, filters, view toggle, task cards, pagination.
+  tasks/board.html          Three Kanban columns with cards and move/arrow forms.
+  tasks/form.html           Create/edit form with inline errors and error summary.
+  tasks/_filters.html       Shared filter bar partial (status, priority, overdue, sort, Clear).
+  tasks/_view_toggle.html   Shared List / Board segmented toggle.
+  errors/error.html         Friendly HTML error page (non-API paths).
+  Static assets: static/css/style.css (light theme, ~560 lines) and static/js/app.js
+  (toasts auto-dismiss/close, HTML5 drag & drop for Kanban). Cache-busted with ?v=2.
+
+================================================================================
+9. AUTHENTICATION, SESSIONS & SECURITY
+================================================================================
+Tokens
+  - HS256 JWTs signed with JWT_SECRET_KEY (different from SECRET_KEY).
+  - Claims: sub (user id as string), type ("access"|"refresh"), iat, exp.
+  - Access token lifetime: JWT_ACCESS_TOKEN_MINUTES (default 15).
+  - Refresh token lifetime: JWT_REFRESH_TOKEN_DAYS (default 7).
+  - decode_token requires exp, iat, sub, type and checks the expected type.
+  - Refresh endpoint returns only a new access token (the refresh token is not rotated
+    in this version; documented in the roadmap).
+
+API vs Web UI
+  - API: Authorization: Bearer <access_token>, stateless per request.
+  - Web UI: cookies tm_access_token and tm_refresh_token (app-specific names to avoid
+    collisions on localhost across ports). HttpOnly, SameSite=Lax, Secure flag set
+    automatically when request.is_secure. Path=/.
+  - Silent refresh: pages before_request uses the refresh cookie to mint a new access
+    token and rewrites the cookie; if refresh fails, cookies are expired.
+  - Logout clears both cookies.
+
+Passwords
+  - Werkzeug generate_password_hash(method="pbkdf2:sha256") with a per-password salt.
+  - check_password_hash for verification; plain text is never stored, logged or returned.
+  - UserSchema never includes password_hash.
+
+Ownership & enumeration
+  - Every task query is filtered by user_id AND deleted_at IS NULL.
+  - Foreign task ids produce the same 404/HTML not-found page as missing ids.
+
+Rate limiting
+  - Flask-Limiter limits auth register/login (API routes AND page POST routes) by
+    default "5 per minute" per client IP (AUTH_RATE_LIMIT).
+  - API over-limit: 429 JSON envelope code rate_limit_exceeded.
+  - HTML over-limit: flash "Too many attempts - please wait a minute before trying
+    again." + redirect to the landing page (which forwards to /tasks or /login).
+  - Storage: RATELIMIT_STORAGE_URI (default memory://). With multiple workers each
+    process has its own counters; use Redis in production for shared limits.
+
+Open redirect protection
+  - _safe_next(target) accepts only paths starting with a single "/" and containing
+    no backslash and not "//"; anything else falls back to /tasks (or /login default).
+  - All internal redirects (login next, quick-add next, board move next) go through it.
+
+Secrets
+  - .env is git-ignored (.env.* ignored except .env.example). Only placeholders live
+    in .env.example and documentation.
+  - BaseConfig.check_required_secrets() raises RuntimeError when SECRET_KEY or
+    JWT_SECRET_KEY is missing or starts with a known placeholder ("change-me",
+    "replace-with"; plus "dev-only", "test-" when FLASK_ENV=production).
+
+OWASP-oriented headers & hardening (current state)
+  - Cookies are HttpOnly + SameSite=Lax (+ Secure behind HTTPS).
+  - Server-side validation on every input; unknown fields rejected.
+  - No raw SQL anywhere (ORM only) -> no SQL injection surface.
+  - Jinja2 autoescaping is on (no |safe on user data).
+
+================================================================================
+10. CONFIGURATION & ENVIRONMENT VARIABLES
+================================================================================
+Loaded   : python-dotenv inside create_app() before importing app.config.
+Template : .env.example (copy to .env and replace placeholders).
+
+Variable                    Required  Default                  Description
+--------------------------  --------  -----------------------  ------------------------------------
+FLASK_ENV                   no        development              development | testing | production
+SECRET_KEY                  YES       -                        Flask secret, >=32 random bytes
+JWT_SECRET_KEY              YES       -                        JWT signing key, different from SECRET_KEY
+DATABASE_URL                no        sqlite:///taskmanager.db SQLAlchemy URL; Postgres/Supabase supported
+JWT_ACCESS_TOKEN_MINUTES    no        15                       Access token lifetime
+JWT_REFRESH_TOKEN_DAYS      no        7                        Refresh token lifetime
+AUTH_RATE_LIMIT             no        5 per minute             Limit for auth register/login
+RATELIMIT_STORAGE_URI       no        memory://                Limiter storage (Redis in production)
+LOG_LEVEL                   no        INFO                     Logging level
+
+Config classes (app/config.py)
+  BaseConfig        shared env-driven defaults + check_required_secrets()
+  DevelopmentConfig DEBUG = True
+  TestingConfig     TESTING/DEBUG True, in-memory SQLite, fixed test keys, AUTH_RATE_LIMIT high
+  ProductionConfig  DEBUG = False, rejects dev-only/test- placeholder secrets
+  get_config(name)  resolves FLASK_ENV (case-insensitive); unknown -> RuntimeError
+
+Database URLs
+  Development : sqlite:///taskmanager.db (instance/ folder, git-ignored)
+  Tests       : sqlite:///:memory: (always, regardless of DATABASE_URL)
+  Production  : postgresql+psycopg://user:pass@host:5432/db
+                Supabase requires the Session pooler host (IPv4) and username
+                postgres.<project-ref>; URL-encode special characters in the password.
+
+================================================================================
+11. ERROR HANDLING MODEL
+================================================================================
+JSON envelope (all /api/ paths)
+  {"error": {"code": "<machine_code>", "message": "<human text>", "details": {...optional}}}
+
+HTML error page (all other paths)
+  templates/errors/error.html with status code, title and message.
+
+Mapping
+  Situation                                  Status  Code
+  -----------------------------------------  ------  ------------------------
+  Marshmallow ValidationError                422     validation_error
+  ConflictError (duplicate email/username)   409     conflict
+  AuthenticationError                        401     authentication_required
+  InvalidTokenError (bad/missing/expired)    401     invalid_token
+  NotFoundError / 404 route                  404     not_found
+  BadRequestError (bad query params, etc.)   400     bad_request
+  RateLimitExceeded (API)                    429     rate_limit_exceeded
+  RateLimitExceeded (HTML)                   302     flash toast + redirect
+  405 Method not allowed                     405     method_not_allowed
+  HTTPException (other, e.g. 418)            exc.code error
+  abort(500) / internal error handler        500     server_error
+  Unexpected Exception (logged with trace)   500     server_error
+
+Implementation: _respond(), _register_error_handlers(), _wants_html() in app/__init__.py.
+_wants_html() is true when request.path does not start with "/api/".
+
+================================================================================
+12. TEMPLATE FILTERS & FRONT-END BEHAVIOUR
+================================================================================
+Jinja filters registered in create_app()
+  datetime(value) -> "Mar 1, 2027 - 10:30 UTC" (empty string for None; naive = UTC,
+                     aware values converted to UTC).
+  duerel(value)   -> "Overdue by 2 days" / "Due in 3 hours" / "Due in less than a minute";
+                     units: less than a minute, minutes, hours, days (proper pluralisation);
+                     empty string for None.
+Context processor injects current_user (g.current_user or None).
+
+CSS (static/css/style.css)
+  - Light modern theme: indigo -> violet gradient accents, soft surfaces, rounded cards.
+  - Glass sticky navbar; responsive grid for stats, filters, task cards and Kanban columns.
+  - Toast slide-in animation, form error blocks, custom select styling.
+
+JavaScript (static/js/app.js)
+  - Toast auto-dismiss + close button (progressive enhancement; works without JS).
+  - Kanban drag & drop: dragstart/dragover/drop submits a hidden form to /tasks/<id>/move
+    with status + next; falls back to the arrow forms when JS is disabled.
+
+================================================================================
+13. PROJECT STRUCTURE
+================================================================================
+backstudent/
+|-- app/
+|   |-- __init__.py              create_app factory, Swagger config, filters, error handlers
+|   |-- config.py                Base/Development/Testing/Production configs + secret checks
+|   |-- extensions.py            db, migrate, limiter
+|   |-- exceptions.py            ServiceError hierarchy
+|   |-- http.py                  JSON error envelope helper
+|   |-- security.py              @login_required for API routes (Bearer JWT)
+|   |-- blueprints/
+|   |   |-- __init__.py
+|   |   |-- auth.py              /api/v1/auth/* endpoints
+|   |   |-- users.py             /api/v1/me
+|   |   |-- tasks.py             /api/v1/tasks* endpoints
+|   |   |-- health.py            /api/v1/health
+|   |   `-- pages.py             server-rendered web UI, cookie auth, filters, board, move
+|   |-- models/
+|   |   |-- __init__.py          exports db models + enums
+|   |   |-- user.py              User model
+|   |   `-- task.py              Task model + Status + Priority enums
+|   |-- schemas/
+|   |   |-- __init__.py
+|   |   |-- auth.py              RegisterSchema, LoginSchema, RefreshSchema
+|   |   |-- fields.py            UTCDateTime custom Marshmallow field
+|   |   |-- task.py              TaskCreate/Update/Read schemas + SORT_CHOICES
+|   |   `-- user.py              UserSchema
+|   |-- services/
+|   |   |-- __init__.py
+|   |   |-- auth_service.py      users, authentication, token issuance/refresh
+|   |   |-- token_service.py     JWT encode/decode
+|   |   `-- task_service.py      task CRUD, filters, sort, pagination, stats
+|   |-- templates/
+|   |   |-- base.html            layout, navbar, toasts
+|   |   |-- auth/login.html, register.html
+|   |   |-- tasks/list.html, board.html, form.html, _filters.html, _view_toggle.html
+|   |   `-- errors/error.html
+|   `-- static/
+|       |-- css/style.css
+|       `-- js/app.js
+|-- migrations/                  alembic.ini, env.py, script.py.mako, versions/
+|-- tests/                       pytest suite (see section 15)
+|-- Dockerfile
+|-- docker-compose.yml
+|-- .dockerignore
+|-- pyproject.toml               dependencies, ruff + pytest + coverage settings
+|-- uv.lock                      pinned dependency lockfile
+|-- .python-version              3.12
+|-- .env.example                 env template (placeholders only)
+|-- .gitignore                   ignores .env, .venv, caches, databases, coverage output
+|-- .pre-commit-config.yaml      ruff check + format on commit
+|-- README.md                    setup, env vars, API curl examples, UI guide, Docker, Supabase
+|-- ARCHITECTURE_AND_DEVELOPMENT.txt   this document
+
+================================================================================
+14. DEVELOPMENT GUIDE
+================================================================================
+Prerequisites
+  - uv (https://docs.astral.sh/uv/) - installs Python 3.12 and dependencies automatically.
+  - Docker + Docker Compose for the container workflow.
+
+First-time setup
+  uv sync                                # create .venv and install dependencies
+  cp .env.example .env                   # then replace every placeholder with real values
+  # generate secrets:
+  uv run python -c "import secrets; print(secrets.token_urlsafe(48))"
+  uv run flask --app app:create_app db upgrade
+
+Run the development server
+  uv run flask --app app:create_app run
+  # Web UI  : http://127.0.0.1:5000/
+  # API docs: http://127.0.0.1:5000/docs/
+  # Health  : http://127.0.0.1:5000/api/v1/health
+
+Environment used by the original setup
+  - Postgres runs in Docker (compose service db); web runs either in Docker or via
+    `uv run flask ...` against DATABASE_URL from .env.
+  - For Docker: `docker compose up -d --build` (wait for the web container to finish
+    its startup sync/migration before sending requests).
+
+Tests & lint
+  uv run pytest                          # full suite + coverage report (fail-under 80%)
+  uv run pytest tests/test_pages.py -q   # one file
+  uv run pytest -q -k overdue            # filter by name
+  uv run ruff check .                    # lint
+  uv run ruff format --check .           # formatting check
+  uv run ruff format .                   # auto-format
+  uv run pre-commit install              # optional: run ruff on every git commit
+
+Database migrations
+  uv run flask --app app:create_app db migrate -m "describe change"   # after model edits
+  uv run flask --app app:create_app db upgrade
+  uv run flask --app app:create_app db downgrade -1
+  Never edit files under migrations/versions/ by hand.
+
+Adding a new API endpoint (checklist)
+  1. Add/extend a Marshmallow schema in app/schemas/.
+  2. Add business logic to app/services/ (raise domain exceptions, never HTTP objects).
+  3. Add a thin handler in app/blueprints/ with @login_required if protected and a
+     docstring in flasgger YAML format (tags, parameters, responses).
+  4. Add tests for happy path, validation errors, auth/ownership (foreign id -> 404).
+  5. Run pytest + ruff.
+
+Adding a web page
+  1. Add a route in app/blueprints/pages.py (decorate with @login_required).
+  2. Create/extend a template that extends base.html; reuse partials and CSS variables.
+  3. Use flash + redirect (PRG) for form submissions; go through _safe_next for redirects.
+  4. Add page tests asserting status, redirects, rendered content and toasts.
+
+Coding conventions
+  - Type hints + `from __future__ import annotations` everywhere.
+  - Double quotes, 100-char line length (ruff config in pyproject.toml).
+  - Docstrings on modules, public functions and routes.
+  - Keep handlers thin; services return models/dicts, raise ServiceError subclasses.
+  - Log unexpected exceptions only through Flask's logger; never log passwords or tokens.
+
+================================================================================
+15. TESTING STRATEGY & QUALITY GATES
+================================================================================
+Framework: pytest, coverage configured in pyproject.toml (branch coverage, fail_under=80).
+
+Fixtures (tests/conftest.py)
+  app                creates app via create_app("testing"), in-memory SQLite, create_all/drop_all
+  client             app.test_client()
+  auth_headers       registers + logs in alice, returns {"Authorization": "Bearer ..."}
+  other_auth_headers same for bob (ownership tests)
+  make_headers       factory for arbitrary users
+
+Test files
+  tests/test_health.py       health endpoint
+  tests/test_docs.py         Swagger UI served
+  tests/test_models.py       password hashing, defaults, soft-delete flag, overdue flag
+  tests/test_auth.py         register/login/refresh, duplicates, validation, /me
+  tests/test_tasks.py        CRUD, filters, sorting, pagination, overdue, soft delete,
+                             ownership isolation (foreign id -> 404)
+  tests/test_rate_limit.py   API 429 envelope, register limit
+  tests/test_pages.py        web UI: landing, auth pages, dashboard, toggle, edit, delete,
+                             quick-add success + bounce, board rendering, move, foreign moves
+  tests/test_config.py       get_config resolution, production fail-fast secret checks
+  tests/test_edge_cases.py   template filters, 405/500/unhandled error handlers, HTML rate
+                             limit toast, service guards (update whitelist, invalid sort),
+                             login/register/quick-add/edit validation branches, foreign
+                             toggle/delete, overdue=true/false, sort links, pagination ellipsis
+
+Latest results (iteration 2)
+  Tests    : 129 passed
+  Coverage : 99% overall (app/__init__.py, blueprints/auth|users|tasks|health,
+             config, exceptions, extensions, http, schemas, auth_service,
+             task_service, token_service at 100%; pages.py 99%; minor misses are
+             __repr__ helpers and one defensive branch)
+  Lint     : ruff check clean; ruff format clean (35 files)
+  Docker   : compose up --build, migrations applied on start, gunicorn 2 workers
+
+Quality gates before every push
+  [ ] uv run ruff check .        -> no issues
+  [ ] uv run ruff format --check . -> no diffs
+  [ ] uv run pytest              -> all green, coverage >= 80%
+  [ ] git status                 -> .env / .venv / caches NOT staged
+  [ ] docker compose up -d --build -> /api/v1/health returns {"status":"ok"}
+
+================================================================================
+16. DOCKER & DEPLOYMENT
+================================================================================
+Dockerfile (multi-step dependency caching)
+  FROM python:3.12-slim, ENV PYTHONDONTWRITEBYTECODE=1, PYTHONUNBUFFERED=1, PIP_NO_CACHE_DIR=1
+  pip install uv==0.12.1
+  COPY pyproject.toml uv.lock .python-version ./
+  RUN uv sync --frozen --no-dev                 # exact locked deps, no dev tools
+  COPY . .
+  ENV PATH="/app/.venv/bin:$PATH"               # use the pre-built venv directly
+  EXPOSE 5000
+  CMD flask --app app:create_app db upgrade && \
+      gunicorn --bind 0.0.0.0:5000 --workers 2 'app:create_app()'
+  Why no `uv run` in CMD: uv run would re-sync the project (and download dev tools
+  like ruff) on every container start, slowing boots and needing network access.
+
+docker-compose.yml
+  web : builds ., exposes 0.0.0.0:5000 -> 5000, env from .env (required SECRET_KEY,
+        JWT_SECRET_KEY, DATABASE_URL, FLASK_ENV via ${VAR:?} interpolation),
+        depends_on db healthy, restart unless-stopped.
+  db  : postgres:16-alpine, internal network only, named volume pgdata, healthcheck
+        pg_isready; POSTGRES_* variables come from the host environment/.env.
+  Commands:
+    docker compose up -d --build     start/rebuild
+    docker compose logs -f web       follow logs (look for gunicorn "Booting worker")
+    docker compose down              stop (volume persists)
+    docker compose down -v           stop and delete database data
+
+Production notes
+  - Set FLASK_ENV=production and real 32+ byte secrets (dev-only/test- values rejected).
+  - Migrations run automatically before gunicorn starts.
+  - Use a managed PostgreSQL (e.g. Supabase session pooler) by setting DATABASE_URL.
+  - For several workers/replicas set RATELIMIT_STORAGE_URI=redis://... so rate limits
+    are shared (memory:// is per-process).
+  - Terminate TLS at a reverse proxy and forward X-Forwarded-Proto so cookies get Secure.
+  - Keep exactly 2-4 gunicorn workers per small container; tune --workers to CPU.
+  - Health probe: GET /api/v1/health.
+
+Smoke test after deploy (PowerShell + curl.exe)
+  curl.exe -s http://127.0.0.1:5000/api/v1/health
+  curl.exe -s -o NUL -w "%{http_code}" http://127.0.0.1:5000/login
+
+================================================================================
+17. SPIRAL DEVELOPMENT LOG (ITERATION HISTORY)
+================================================================================
+Process used (spiral model: repeat passes, each pass lowers risk and raises quality)
+  Step 1  Identify & debug   - run the system, inspect logs, review code paths
+  Step 2  Fix errors         - correct root causes, not symptoms
+  Step 3  Improve quality    - refactor duplication, harden boundaries, add tests
+  Step 4  Document           - update README and this architecture/development file
+  Step 5  Release            - commit and push to GitHub after all gates pass
+
+ITERATION 1 - Feature completion and stabilisation
+  Built: config, models, migrations, auth API (JWT + refresh), task CRUD with filters,
+  sorting, pagination, soft delete, unified errors, Swagger docs, rate limiting,
+  Docker + compose, pytest suite (85 tests), Supabase integration via session pooler.
+  Stabilisation fixes: multipart/pagination/dashboard rendering issues; secrets moved
+  to env vars and placeholder rejection added; tests raised 85 -> 92, coverage ~92%.
+
+ITERATION 2 - Hardening, performance and quality pass (this iteration)
+  Debug findings
+    F1  User.tasks relationship used lazy="selectin": every authenticated request loaded
+        the user AND issued an extra query fetching ALL of that user's tasks.
+    F2  Dockerfile started the container with `uv run flask... && uv run gunicorn...`,
+        which re-synced the environment and downloaded dev packages (ruff, virtualenv)
+        on every boot - slow starts and a window where login attempts failed right after
+        a rebuild/restart.
+    F3  task_service.update_task assigned arbitrary dict keys with setattr; a future
+        caller passing a raw payload could overwrite user_id, deleted_at or id.
+    F4  The "active filters" expression was duplicated between task_list and task_board.
+    F5  Coverage gaps: template filters, 405/500/unhandled handlers, the HTML rate-limit
+        toast path, config fail-fast secret checks, several page validation branches,
+        pagination ellipsis, overdue=true/false filters, service guards.
+  Fixes applied
+    F1  Removed lazy="selectin" (default lazy loading) in app/models/user.py.
+    F2  Dockerfile now puts /app/.venv/bin on PATH and runs flask/gunicorn directly;
+        no runtime dependency resolution or downloads.
+    F3  Added _UPDATABLE_FIELDS whitelist in task_service.update_task -> BadRequestError
+        with the rejected field names for unknown keys.
+    F4  Extracted _has_active_filters(filters) used by both list and board views.
+    F5  Added tests/test_config.py and tests/test_edge_cases.py; expanded coverage from
+        92% to 99% and tests from 92 to 129, including HTML error pages, JSON envelopes
+        for API paths, rate-limit redirect toast, secret placeholder rejection, and
+        cross-user toggle/delete protection.
+  Verification
+    ruff check + format clean; pytest 129 passed at 99% coverage; Docker image rebuilt
+    and smoke-tested (login, dashboard, quick-add, board, API health).
+
+Next iterations (candidates)
+  - Iteration 3: CI pipeline (GitHub Actions: ruff + pytest on push), Redis limiter
+    storage option exercised in tests, security headers (CSP, X-Content-Type-Options,
+    X-Frame-Options), CSRF tokens on web forms.
+  - Iteration 4: refresh-token rotation/revocation, password reset + email verification,
+    case-insensitive username uniqueness, task search, tags/labels, bulk actions.
+
+================================================================================
+18. KNOWN LIMITATIONS & ROADMAP
+================================================================================
+Current limitations (intentional for this scope)
+  - No refresh token rotation/revocation list: refresh tokens stay valid until expiry.
+  - Rate limiter uses in-memory storage by default: per-process counters with multiple
+    gunicorn workers (set RATELIMIT_STORAGE_URI to Redis for shared limits).
+  - Web forms rely on SameSite=Lax cookies; no explicit CSRF token field yet.
+  - No security headers middleware (CSP, HSTS, X-Frame-Options) yet.
+  - Username uniqueness is case-sensitive (email is lower-cased and unique).
+  - Kanban board shows at most 100 tasks per filter set (noted on the page when more).
+  - No email verification, password reset or account deletion endpoints.
+  - Single-container deployment; horizontal scaling needs shared limiter storage.
+
+Roadmap (suggested order)
+  1. GitHub Actions CI: ruff check, ruff format --check, pytest on every push/PR.
+  2. Redis-backed Flask-Limiter storage in production compose.
+  3. Security headers + CSRF protection for HTML forms.
+  4. Refresh token rotation with revocation table + "logout everywhere".
+  5. Optional features: search, labels, task attachments, due-date reminders.
+
+================================================================================
+19. MAINTENANCE CHECKLIST
+================================================================================
+Routine
+  [ ] Pull latest changes; run uv sync if uv.lock changed.
+  [ ] Apply new migrations: uv run flask --app app:create_app db upgrade.
+  [ ] Run tests and lint before committing (see section 15 gates).
+  [ ] Never commit .env, database files, coverage output or .venv.
+
+When rotating secrets
+  [ ] Generate new SECRET_KEY / JWT_SECRET_KEY (>= 32 random bytes, distinct values).
+  [ ] Update deployment secrets / .env, restart containers.
+  [ ] Note: rotating JWT_SECRET_KEY invalidates all existing tokens (users log in again).
+
+Troubleshooting quick reference
+  - 429 on login/register: wait 60 seconds (default 5 attempts/minute per IP).
+    Multiple workers may each allow their own quota until the window resets.
+  - "Missing required environment variables" at startup: set SECRET_KEY and
+    JWT_SECRET_KEY in .env; production also rejects dev-only/test- placeholders.
+  - "connection closed unexpectedly" right after docker compose up: container still
+    starting (migrations + gunicorn workers) - wait a few seconds and retry.
+  - Supabase "no tenant identifier" / IPv6 failure: use the session pooler host and
+    the postgres.<project-ref> username as described in README section 8.
+  - Stale styling after an update: hard-refresh the browser (Ctrl+F5); static URLs
+    carry a ?v=2 cache-busting query.
+
+================================================================================
+END OF DOCUMENT
+================================================================================

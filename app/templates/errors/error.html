@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}{{ code }} · Task Manager{% endblock %}
+{% block content %}
+<div class="error-wrap card">
+  <div class="error-code">{{ code }}</div>
+  <h1>{{ title }}</h1>
+  <p class="muted">{{ message }}</p>
+  <a class="btn btn-primary" href="{{ url_for('pages.index') }}">Back to Task Manager</a>
+</div>
+{% endblock %}

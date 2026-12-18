@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% set view = "list" %}
+{% set filter_action = url_for('pages.task_list') %}
+{% block title %}My Tasks · Task Manager{% endblock %}
+{% block content %}
+
+<div class="page-head">
+  <div>
+    <h1>My Tasks</h1>
+    <p class="muted">Everything on your plate, at a glance.</p>
+  </div>
+  <div class="page-head-actions">
+    {% include "tasks/_view_toggle.html" %}
+    <a class="btn btn-primary" href="{{ url_for('pages.task_new') }}">+ New task</a>
+  </div>
+</div>
+
+<section class="stats" aria-label="Task statistics">
+  <div class="stat stat-total">
+    <span class="stat-num">{{ stats.total }}</span>
+    <span class="stat-label">Total</span>
+  </div>
+  <div class="stat stat-todo">
+    <span class="stat-num">{{ stats.todo }}</span>
+    <span class="stat-label">To do</span>
+  </div>
+  <div class="stat stat-progress">
+    <span class="stat-num">{{ stats.in_progress }}</span>
+    <span class="stat-label">In progress</span>
+  </div>
+  <div class="stat stat-done">
+    <span class="stat-num">{{ stats.done }}</span>
+    <span class="stat-label">Done</span>
+  </div>
+  <div class="stat stat-overdue">
+    <span class="stat-num">{{ stats.overdue }}</span>
+    <span class="stat-label">Overdue</span>
+  </div>
+</section>
+
+<form class="quick-add" method="post" action="{{ url_for('pages.task_new') }}" autocomplete="off">
+  <input type="hidden" name="next" value="{{ list_url }}">
+  <span class="qa-plus" aria-hidden="true">+</span>
+  <input class="qa-input" name="title" maxlength="200" required
+         placeholder="Quick add — type a task and press Enter…"
+         aria-label="New task title">
+  <button class="btn btn-primary btn-small qa-submit" type="submit">Add</button>
+</form>
+
+{% include "tasks/_filters.html" %}
+
+{% if tasks %}
+<p class="muted list-count">
+  Showing {{ tasks|length }} of {{ pagination.total }} task{{ 's' if pagination.total != 1 else '' }}
+</p>
+<ul class="task-list">
+  {% for task in tasks %}
+  <li class="task-card{% if task.is_overdue %} overdue{% endif %}" style="--i: {{ loop.index0 }}">
+    <form class="toggle-form" method="post" action="{{ url_for('pages.task_toggle', task_id=task.id) }}">
+      <button class="toggle{% if task.status.value == 'done' %} is-done{% endif %}"
+              type="submit"
+              aria-label="Toggle completion for {{ task.title }}"
+              title="Mark done / not done">✓</button>
+    </form>
+    <div class="task-body">
+      <div class="task-top">
+        <span class="task-title{% if task.status.value == 'done' %} done{% endif %}">{{ task.title }}</span>
+        <span class="badge status-{{ task.status.value }}">
+          {{ task.status.value|replace('_', ' ') }}
+        </span>
+        <span class="badge priority-{{ task.priority.value }}">{{ task.priority.value }}</span>
+      </div>
+      {% if task.description %}
+      <p class="task-desc">{{ task.description }}</p>
+      {% endif %}
+      <div class="task-meta">
+        {% if task.due_date %}
+        <span class="due{% if task.is_overdue %} overdue-text{% endif %}">
+          📅 {{ task.due_date|datetime }} <span class="due-rel">({{ task.due_date|duerel }})</span>
+        </span>
+        {% endif %}
+        <span>Updated {{ task.updated_at.strftime('%Y-%m-%d') }}</span>
+      </div>
+    </div>
+    <div class="task-actions">
+      <a class="btn btn-ghost btn-small" href="{{ url_for('pages.task_edit', task_id=task.id) }}">Edit</a>
+      <form method="post" action="{{ url_for('pages.task_delete', task_id=task.id) }}">
+        <button class="btn btn-danger-ghost btn-small" type="submit">Delete</button>
+      </form>
+    </div>
+  </li>
+  {% endfor %}
+</ul>
+{% elif active_filters %}
+<div class="empty card">
+  <div class="empty-icon">🔍</div>
+  <h2>No tasks match your filters</h2>
+  <p class="muted">Try widening your search.</p>
+  <a class="btn btn-primary" href="{{ url_for('pages.task_list') }}">Clear</a>
+</div>
+{% else %}
+<div class="empty card">
+  <div class="empty-icon">🎉</div>
+  <h2>No tasks yet</h2>
+  <p class="muted">Create your first task to get started.</p>
+  <a class="btn btn-primary" href="{{ url_for('pages.task_new') }}">+ New task</a>
+</div>
+{% endif %}
+
+{% if page_links %}
+<nav class="pagination" aria-label="Pagination">
+  {% if prev_url %}
+  <a class="page-btn" href="{{ prev_url }}">← Prev</a>
+  {% else %}
+  <span class="page-btn disabled">← Prev</span>
+  {% endif %}
+  {% for link in page_links %}
+    {% if link.url %}
+    <a class="page-btn{% if link.active %} active{% endif %}" href="{{ link.url }}">{{ link.label }}</a>
+    {% else %}
+    <span class="page-btn ellipsis">{{ link.label }}</span>
+    {% endif %}
+  {% endfor %}
+  {% if next_url %}
+  <a class="page-btn" href="{{ next_url }}">Next →</a>
+  {% else %}
+  <span class="page-btn disabled">Next →</span>
+  {% endif %}
+</nav>
+{% endif %}
+{% endblock %}

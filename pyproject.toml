@@ -1,0 +1,57 @@
+[project]
+name = "task-manager-api"
+version = "0.1.0"
+description = "Task Manager API - a Flask REST API for managing personal tasks"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "flask>=3.1",
+    "flask-sqlalchemy>=3.1",
+    "flask-migrate>=4.0",
+    "python-dotenv>=1.0",
+    "pyjwt>=2.15.1",
+    "marshmallow>=4.4.0",
+    "email-validator>=2.4.0",
+    "flasgger>=0.9.7.1",
+    "flask-limiter>=4.1.1",
+    "psycopg[binary]>=3.3.10",
+    "gunicorn>=27.0.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "ruff>=0.9",
+    "pre-commit>=4.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["migrations"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # bugbear
+    "UP",  # pyupgrade
+    "SIM", # simplify
+]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q --cov=app --cov-report=term-missing"
+
+[tool.coverage.run]
+source = ["app"]
+branch = true
+omit = ["*/migrations/*"]

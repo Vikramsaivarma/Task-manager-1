@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% set view = "board" %}
+{% set filter_action = url_for('pages.task_board') %}
+{% block title %}Board · Task Manager{% endblock %}
+{% block content %}
+{% set order = ['todo', 'in_progress', 'done'] %}
+
+<div class="page-head">
+  <div>
+    <h1>Board</h1>
+    <p class="muted">Drag cards between columns — or use the arrows.</p>
+  </div>
+  <div class="page-head-actions">
+    {% include "tasks/_view_toggle.html" %}
+    <a class="btn btn-primary" href="{{ url_for('pages.task_new') }}">+ New task</a>
+  </div>
+</div>
+
+{% include "tasks/_filters.html" %}
+
+<div class="kb-board">
+  {% for key, column_tasks in columns.items() %}
+  <section class="kb-column" data-status="{{ key }}" data-next="{{ board_url }}">
+    <header class="kb-col-head">
+      <span class="kb-dot kb-dot-{{ key }}"></span>
+      <h2>{{ key|replace('_', ' ')|title }}</h2>
+      <span class="kb-count">{{ column_tasks|length }}</span>
+    </header>
+    {% for task in column_tasks %}
+    <article class="kb-card{% if task.is_overdue %} overdue{% endif %}"
+             draggable="true"
+             data-task-id="{{ task.id }}"
+             data-move-action="{{ url_for('pages.task_move', task_id=task.id) }}">
+      <div class="kb-card-top">
+        <span class="kb-title">{{ task.title }}</span>
+        <span class="badge priority-{{ task.priority.value }}">{{ task.priority.value }}</span>
+      </div>
+      {% if task.description %}
+      <p class="kb-desc">{{ task.description }}</p>
+      {% endif %}
+      <div class="kb-meta">
+        {% if task.due_date %}
+        <span class="due{% if task.is_overdue %} overdue-text{% endif %}">📅 {{ task.due_date|datetime }}</span>
+        {% else %}
+        <span class="due">No due date</span>
+        {% endif %}
+      </div>
+      <div class="kb-foot">
+        <form method="post" action="{{ url_for('pages.task_move', task_id=task.id) }}">
+          <input type="hidden" name="next" value="{{ board_url }}">
+          {% for status_value in moves[task.id] %}
+          <button class="kb-move" type="submit" name="status" value="{{ status_value }}"
+                  title="Move to {{ status_value|replace('_', ' ') }}"
+                  aria-label="Move {{ task.title }} to {{ status_value|replace('_', ' ') }}">
+            {{ '←' if order.index(status_value) < order.index(key) else '→' }}
+          </button>
+          {% endfor %}
+        </form>
+        <a class="kb-edit" href="{{ url_for('pages.task_edit', task_id=task.id) }}">Edit</a>
+      </div>
+    </article>
+    {% else %}
+    <div class="kb-empty">Nothing here yet</div>
+    {% endfor %}
+  </section>
+  {% endfor %}
+</div>
+
+{% if total > 100 %}
+<p class="muted board-note">Showing the first {{ 100 }} of {{ total }} matching tasks.</p>
+{% endif %}
+{% endblock %}

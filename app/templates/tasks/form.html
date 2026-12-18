@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Edit task' if task else 'New task' }} · Task Manager{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>{{ 'Edit task' if task else 'New task' }}</h1>
+    <p class="muted">
+      {% if task %}Update the details of “{{ task.title }}”.{% else %}What needs to get done?{% endif %}
+    </p>
+  </div>
+  <a class="btn btn-ghost" href="{{ url_for('pages.task_list') }}">← Back to tasks</a>
+</div>
+
+{% if errors %}
+<div class="form-errors" role="alert">
+  <strong>Please fix the following:</strong>
+  <ul>
+    {% for error in errors %}<li>{{ error }}</li>{% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<form class="card form-card" method="post" action="{{ action }}">
+  <label class="field">
+    <span>Title <em>*</em></span>
+    <input name="title" value="{{ form.get('title', '') }}" placeholder="e.g. Finish the report"
+           maxlength="200" required autofocus>
+  </label>
+
+  <label class="field">
+    <span>Description</span>
+    <textarea name="description" rows="4" maxlength="5000"
+              placeholder="Optional details, links, steps…">{{ form.get('description', '') }}</textarea>
+  </label>
+
+  <div class="form-row">
+    <label class="field">
+      <span>Status</span>
+      <select name="status">
+        <option value="todo" {% if form.get('status') == 'todo' %}selected{% endif %}>To do</option>
+        <option value="in_progress" {% if form.get('status') == 'in_progress' %}selected{% endif %}>In progress</option>
+        <option value="done" {% if form.get('status') == 'done' %}selected{% endif %}>Done</option>
+      </select>
+    </label>
+    <label class="field">
+      <span>Priority</span>
+      <select name="priority">
+        <option value="low" {% if form.get('priority') == 'low' %}selected{% endif %}>Low</option>
+        <option value="medium" {% if form.get('priority') == 'medium' %}selected{% endif %}>Medium</option>
+        <option value="high" {% if form.get('priority') == 'high' %}selected{% endif %}>High</option>
+        <option value="urgent" {% if form.get('priority') == 'urgent' %}selected{% endif %}>Urgent</option>
+      </select>
+    </label>
+  </div>
+
+  <label class="field">
+    <span>Due date &amp; time</span>
+    <input type="datetime-local" name="due_date" value="{{ form.get('due_date', '') }}">
+    <small class="hint">Times are in UTC. Leave empty for no due date.</small>
+  </label>
+
+  <div class="form-actions">
+    <button class="btn btn-primary" type="submit">{{ 'Save changes' if task else 'Create task' }}</button>
+    <a class="btn btn-ghost" href="{{ url_for('pages.task_list') }}">Cancel</a>
+  </div>
+</form>
+{% endblock %}

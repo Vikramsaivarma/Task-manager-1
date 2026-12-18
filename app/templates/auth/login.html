@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Log in · Task Manager{% endblock %}
+{% block content %}
+<div class="auth-wrap">
+  <div class="card auth-card">
+    <div class="auth-brand"><span class="brand-mark">✓</span> Task Manager</div>
+    <h1>Welcome back</h1>
+    <p class="muted">Log in to see your tasks.</p>
+
+    {% if errors %}
+    <div class="form-errors" role="alert">
+      <ul>
+        {% for error in errors %}<li>{{ error }}</li>{% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+
+    <form method="post" action="{{ url_for('pages.login', next=next) if next else url_for('pages.login') }}">
+      <label class="field">
+        <span>Email</span>
+        <input type="email" name="email" value="{{ form.get('email', '') }}"
+               placeholder="you@example.com" autocomplete="email" required autofocus>
+      </label>
+      <label class="field">
+        <span>Password</span>
+        <input type="password" name="password" placeholder="••••••••"
+               autocomplete="current-password" required>
+      </label>
+      <button class="btn btn-primary btn-block" type="submit">Log in</button>
+    </form>
+
+    <p class="auth-alt">No account yet? <a href="{{ url_for('pages.register') }}">Sign up free</a></p>
+  </div>
+</div>
+{% endblock %}

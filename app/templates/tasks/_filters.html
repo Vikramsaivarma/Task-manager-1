@@ -1,0 +1,46 @@
+<form class="filters card" method="get" action="{{ filter_action }}">
+  <div class="filter-field">
+    <label for="f-status">Status</label>
+    <select id="f-status" name="status">
+      <option value="">All</option>
+      {% for s in statuses %}
+      <option value="{{ s.value }}" {% if filters.status == s.value %}selected{% endif %}>
+        {{ s.value|replace('_', ' ')|title }}
+      </option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="filter-field">
+    <label for="f-priority">Priority</label>
+    <select id="f-priority" name="priority">
+      <option value="">All</option>
+      {% for p in priorities %}
+      <option value="{{ p.value }}" {% if filters.priority == p.value %}selected{% endif %}>
+        {{ p.value|title }}
+      </option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="filter-field">
+    <label for="f-overdue">Due date</label>
+    <select id="f-overdue" name="overdue">
+      <option value="" {% if not filters.overdue %}selected{% endif %}>Any</option>
+      <option value="true" {% if filters.overdue == 'true' %}selected{% endif %}>Overdue only</option>
+      <option value="false" {% if filters.overdue == 'false' %}selected{% endif %}>Not overdue</option>
+    </select>
+  </div>
+  <div class="filter-field">
+    <label for="f-sort">Sort by</label>
+    <select id="f-sort" name="sort">
+      {% for value, label in sort_labels.items() %}
+      <option value="{{ value }}" {% if filters.sort == value %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="filter-actions">
+    <button class="btn btn-primary" type="submit">Apply</button>
+    {% if active_filters %}
+    <a class="btn btn-ghost" href="{{ filter_action }}">Clear</a>
+    {% endif %}
+  </div>
+</form>

@@ -1,0 +1,30 @@
+# Environments
+.venv/
+venv/
+env/
+
+# Environment variables (secrets)
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Databases
+*.db
+*.sqlite3
+instance/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
