@@ -55,3 +55,11 @@ addopts = "-q --cov=app --cov-report=term-missing"
 source = ["app"]
 branch = true
 omit = ["*/migrations/*"]
+
+[tool.coverage.report]
+# Hard quality gate: pytest fails if total coverage drops below this.
+fail_under = 80
+
+[tool.vercel]
+# Vercel Flask preset: load the module-level `app` from wsgi.py (repository root).
+entrypoint = "wsgi:app"

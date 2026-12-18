@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.config import DevelopmentConfig, ProductionConfig, TestingConfig, get_config
+from app.config import DevelopmentConfig, ProductionConfig, TestingConfig, _env_flag, get_config
 
 
 def test_get_config_resolves_known_names_and_rejects_unknown():
@@ -34,7 +34,47 @@ def test_production_rejects_placeholder_secrets(monkeypatch, placeholder):
 def test_production_accepts_strong_secrets(monkeypatch):
     monkeypatch.setattr(ProductionConfig, "SECRET_KEY", "s" * 48)
     monkeypatch.setattr(ProductionConfig, "JWT_SECRET_KEY", "j" * 48)
+    monkeypatch.setattr(
+        ProductionConfig, "SQLALCHEMY_DATABASE_URI", "postgresql+psycopg://u:p@db:5432/task"
+    )
     ProductionConfig.check_required_secrets()  # must not raise
+
+
+def test_production_rejects_reusing_one_secret_for_both(monkeypatch):
+    monkeypatch.setattr(ProductionConfig, "SECRET_KEY", "x" * 48)
+    monkeypatch.setattr(ProductionConfig, "JWT_SECRET_KEY", "x" * 48)
+    with pytest.raises(RuntimeError, match="must be different"):
+        ProductionConfig.check_required_secrets()
+
+
+@pytest.mark.parametrize("db_url", [None, "", "sqlite:///taskmanager.db", "sqlite:///:memory:"])
+def test_production_rejects_missing_or_sqlite_database(monkeypatch, db_url):
+    # Serverless / container production filesystems are ephemeral or read-only:
+    # production must point DATABASE_URL at a real PostgreSQL server.
+    monkeypatch.setattr(ProductionConfig, "SECRET_KEY", "s" * 48)
+    monkeypatch.setattr(ProductionConfig, "JWT_SECRET_KEY", "j" * 48)
+    monkeypatch.setattr(ProductionConfig, "SQLALCHEMY_DATABASE_URI", db_url)
+    with pytest.raises(RuntimeError, match="PostgreSQL"):
+        ProductionConfig.check_required_secrets()
+
+
+@pytest.mark.parametrize(
+    ("raw", "default", "expected"),
+    [
+        (None, True, True),
+        ("", True, True),
+        ("false", True, False),
+        ("YES", False, True),
+        (" 1 ", False, True),
+        ("0", True, False),
+    ],
+)
+def test_env_flag_parses_booleans(monkeypatch, raw, default, expected):
+    if raw is None:
+        monkeypatch.delenv("TRUST_PROXY_HEADERS", raising=False)
+    else:
+        monkeypatch.setenv("TRUST_PROXY_HEADERS", raw)
+    assert _env_flag("TRUST_PROXY_HEADERS", default) is expected
 
 
 def test_testing_config_ignores_its_test_prefixed_secrets():

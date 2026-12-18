@@ -90,18 +90,23 @@ python-dotenv). `.env` is git-ignored; `.env.example` is the committed template.
 | `JWT_REFRESH_TOKEN_DAYS` | no | `7` | Refresh token lifetime (days) |
 | `AUTH_RATE_LIMIT` | no | `5 per minute` | Rate limit for `/auth/register` and `/auth/login` (per IP) |
 | `RATELIMIT_STORAGE_URI` | no | `memory://` | Flask-Limiter storage (use Redis in multi-process production) |
-| `LOG_LEVEL` | no | `INFO` | Logging level |
+| `PASSWORD_HASH_METHOD` | no | `pbkdf2:sha256` | Werkzeug password hasher spec (tests use `pbkdf2:sha256:1000` for speed) |
+| `TRUST_PROXY_HEADERS` | no | off (`true` in production) | Trust one hop of `X-Forwarded-*` headers (Vercel edge / nginx) via `ProxyFix` |
+| `LOG_LEVEL` | no | `INFO` | Logging level (applied to the Flask logger) |
 
 Security rules enforced at startup: placeholders (`replace-with...`, `change-me...`)
 are always rejected; `dev-only...` and `test-...` keys are additionally rejected when
-`FLASK_ENV=production`.
+`FLASK_ENV=production`; production also requires `SECRET_KEY` and `JWT_SECRET_KEY` to be
+different values and `DATABASE_URL` to point to PostgreSQL (SQLite is development-only).
+Every response also carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`
+and `Referrer-Policy: strict-origin-when-cross-origin`.
 
 ---
 
 ## 3. Running tests and linting
 
 ```bash
-uv run pytest                 # 129 tests + coverage report (target ≥ 80%, currently 99%)
+uv run pytest                 # 168 tests + coverage report (gate ≥ 80%, currently ~99.9%)
 uv run pytest tests/test_auth.py -k login   # run one file / filter
 uv run ruff check .           # lint
 uv run ruff format .          # format
@@ -114,7 +119,9 @@ lowers the limit to prove 429 works).
 
 ---
 
-## 4. Docker
+## 4. Deploying: Docker & Vercel
+
+### Docker
 
 ```bash
 cp .env.example .env      # once — compose reads SECRET_KEY / JWT_SECRET_KEY from it
@@ -135,6 +142,58 @@ Notes:
   `flask db upgrade`, then serves with gunicorn (2 workers).
 - With 2 workers the in-memory rate limiter keeps per-process counters; set
   `RATELIMIT_STORAGE_URI=redis://...` for shared limits in production.
+- Both services use `restart: unless-stopped` and have healthchecks: `db` via
+  `pg_isready`, `web` via the `/api/v1/health` endpoint (docker compose ps → healthy).
+
+### Vercel (serverless, Flask preset)
+
+`wsgi.py` exposes the module-level `app` that Vercel's Flask preset looks for, and
+`pyproject.toml` pins it explicitly:
+
+```toml
+[tool.vercel]
+entrypoint = "wsgi:app"
+```
+
+Vercel installs the locked dependencies from `pyproject.toml` / `uv.lock` and runs the
+whole Flask app as one Python Function (no build command needed; `.python-version` 3.12).
+
+1. Import the GitHub repository in Vercel (Framework Preset: **Flask**; leave Build
+   Command and Output Directory empty).
+2. Add these **Environment Variables** (Project Settings → Environment Variables) for
+   Production and Preview. Generate two *different* secrets with
+   `python -c "import secrets; print(secrets.token_urlsafe(48))"`:
+
+   | Variable | Value |
+   |---|---|
+   | `FLASK_ENV` | `production` |
+   | `SECRET_KEY` | random string A |
+   | `JWT_SECRET_KEY` | random string B (must differ from A) |
+   | `DATABASE_URL` | PostgreSQL URI, e.g. Supabase session pooler `postgresql+psycopg://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres` |
+
+   Optional: `JWT_ACCESS_TOKEN_MINUTES`, `JWT_REFRESH_TOKEN_DAYS`, `AUTH_RATE_LIMIT`,
+   `LOG_LEVEL`, `RATELIMIT_STORAGE_URI`, `TRUST_PROXY_HEADERS` (defaults to `true` in
+   production).
+3. Make sure the schema exists on that database (one-time, from your machine with that
+   `DATABASE_URL` in `.env`): `uv run flask --app wsgi db upgrade`. Migrations are not
+   run automatically on Vercel.
+4. Deploy. Verify `https://<project>.vercel.app/api/v1/health` → `{"status":"ok"}`, then
+   open `/` (web UI) and `/docs/` (Swagger UI).
+
+Vercel-specific behaviour:
+- **PostgreSQL is required.** The serverless filesystem is ephemeral/read-only, so the
+  production config refuses to start when `DATABASE_URL` is missing or points to SQLite.
+- Missing/placeholder secrets (or `SECRET_KEY == JWT_SECRET_KEY`) fail fast at startup
+  with an error naming the variable — check Vercel **Runtime Logs** if a request 500s.
+- `wsgi.py` defaults to the production config when `FLASK_ENV` is not set; locally it
+  still reads `FLASK_ENV` from `.env` (usually `development`).
+- In production `ProxyFix` trusts one hop of `X-Forwarded-*` headers, so behind Vercel's
+  TLS edge `request.is_secure` is true (cookies get `Secure`) and the rate limiter sees
+  the real client IP. Set `TRUST_PROXY_HEADERS=false` only if clients reach Flask directly.
+- Default `RATELIMIT_STORAGE_URI=memory://` means per-function-instance counters; set a
+  Redis URL for shared limits across instances.
+- `/static/...` files are served by the Flask function; move them to a root `public/`
+  folder later if you want Vercel's CDN to serve them instead.
 
 ---
 
@@ -322,6 +381,7 @@ backstudent/
 │   ├── models/              # User, Task, Status, Priority
 │   ├── templates/           # Jinja2 pages: base layout, auth, tasks, errors
 │   └── static/              # style.css (modern light theme) + app.js
+├── wsgi.py                  # WSGI entrypoint for Vercel (`app = create_app(...)`)
 ├── migrations/              # Alembic versions (never edit by hand)
 ├── tests/                   # pytest suite — one+ test per endpoint
 ├── Dockerfile / docker-compose.yml / .dockerignore
@@ -394,6 +454,8 @@ Tests keep using in-memory SQLite regardless of `DATABASE_URL`.
 | 5 | ✅ done | Tests (≥80% coverage), Docker + compose, this README |
 | 6 | ✅ done | Server-rendered web UI: modern light theme, dashboard, quick-add, Kanban board |
 | 7 | ✅ done | Hardening iteration: lazy-load fix, Docker boot fix, update whitelist, 129 tests / 99% coverage, `ARCHITECTURE_AND_DEVELOPMENT.txt` |
+| 8 | ✅ done | Five check passes: JWT subject validation, timing-safe login, registration race → 409, security headers, API body/param guards, board/JS fixes, enforced coverage gate, compose healthchecks (156 tests / 99.9%) |
+| 9 | ✅ done | Vercel/serverless deploy: root `wsgi.py` + `[tool.vercel]` entrypoint, production requires PostgreSQL `DATABASE_URL`, `ProxyFix` behind trusted proxies, Vercel env-var guide (168 tests / 99.9%) |
 
 Remaining before March 2027 (suggested, not yet scoped):
 - CI pipeline (run pytest + ruff on push)

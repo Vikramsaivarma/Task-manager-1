@@ -4,9 +4,19 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from flask import current_app, has_app_context
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
+
+DEFAULT_PASSWORD_HASH_METHOD = "pbkdf2:sha256"
+
+
+def password_hash_method() -> str:
+    """Hasher method from config; tests lower the work factor for speed."""
+    if has_app_context():
+        return current_app.config.get("PASSWORD_HASH_METHOD", DEFAULT_PASSWORD_HASH_METHOD)
+    return DEFAULT_PASSWORD_HASH_METHOD
 
 
 class User(db.Model):
@@ -34,7 +44,7 @@ class User(db.Model):
 
     def set_password(self, raw_password: str) -> None:
         """Hash a password with a strong, salted algorithm. Never store plain text."""
-        self.password_hash = generate_password_hash(raw_password, method="pbkdf2:sha256")
+        self.password_hash = generate_password_hash(raw_password, method=password_hash_method())
 
     def check_password(self, raw_password: str) -> bool:
         return check_password_hash(self.password_hash, raw_password)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 
 from dotenv import load_dotenv
 from flask import Flask, flash, g, redirect, render_template, request, url_for
 from marshmallow import ValidationError
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from app.http import error_response
 
@@ -142,6 +144,15 @@ def create_app(config_name: str | None = None) -> Flask:
     app.config.from_object(config_cls)
     app.config["SWAGGER"] = SWAGGER_CONFIG
 
+    # Honour LOG_LEVEL (unknown values fall back to INFO).
+    log_level = str(app.config.get("LOG_LEVEL", "INFO")).upper()
+    app.logger.setLevel(getattr(logging, log_level, logging.INFO))
+
+    if app.config.get("TRUST_PROXY_HEADERS"):
+        # Trust one hop of reverse-proxy headers (Vercel edge, nginx, TLS terminator)
+        # so request.is_secure (Secure cookies), client IP and host are accurate.
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
+
     # Extensions
     db.init_app(app)
     migrate.init_app(app, db)
@@ -170,6 +181,15 @@ def create_app(config_name: str | None = None) -> Flask:
 
     _register_template_helpers(app)
     _register_error_handlers(app)
+
+    @app.after_request
+    def _security_headers(response):
+        # Lightweight hardening headers that are safe for pages, API and docs.
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        return response
+
     return app
 
 

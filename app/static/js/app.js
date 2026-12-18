@@ -26,7 +26,10 @@ if (board) {
       event.dataTransfer.effectAllowed = "move";
       card.classList.add("dragging");
     });
-    card.addEventListener("dragend", () => card.classList.remove("dragging"));
+    card.addEventListener("dragend", () => {
+      card.classList.remove("dragging");
+      document.querySelectorAll(".kb-column").forEach((col) => col.classList.remove("drop-hover"));
+    });
   });
 
   document.querySelectorAll(".kb-column").forEach((column) => {
@@ -34,7 +37,12 @@ if (board) {
       event.preventDefault();
       column.classList.add("drop-hover");
     });
-    column.addEventListener("dragleave", () => column.classList.remove("drop-hover"));
+    column.addEventListener("dragleave", (event) => {
+      // Ignore transitions into child elements of the same column.
+      if (!column.contains(event.relatedTarget)) {
+        column.classList.remove("drop-hover");
+      }
+    });
     column.addEventListener("drop", (event) => {
       event.preventDefault();
       column.classList.remove("drop-hover");
@@ -42,6 +50,10 @@ if (board) {
       const card = document.querySelector(`.kb-card[data-task-id="${id}"]`);
       if (!card) {
         return;
+      }
+      const fromColumn = card.closest(".kb-column");
+      if (fromColumn && fromColumn.dataset.status === column.dataset.status) {
+        return; // Dropped back in the same column: nothing to update.
       }
       const form = document.createElement("form");
       form.method = "post";

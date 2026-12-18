@@ -24,19 +24,19 @@
       </label>
       <label class="field">
         <span>Email</span>
-        <input type="email" name="email" value="{{ form.get('email', '') }}"
+        <input type="email" name="email" value="{{ form.get('email', '') }}" maxlength="255"
                placeholder="you@example.com" autocomplete="email" required>
       </label>
       <label class="field">
         <span>Password</span>
         <input type="password" name="password" placeholder="At least 8 characters"
-               minlength="8" autocomplete="new-password" required>
+               minlength="8" maxlength="128" autocomplete="new-password" required>
         <small class="hint">Use at least 8 characters.</small>
       </label>
       <label class="field">
         <span>Confirm password</span>
         <input type="password" name="confirm" placeholder="Repeat your password"
-               minlength="8" autocomplete="new-password" required>
+               minlength="8" maxlength="128" autocomplete="new-password" required>
       </label>
       <button class="btn btn-primary btn-block" type="submit">Sign up</button>
     </form>

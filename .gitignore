@@ -23,6 +23,9 @@ htmlcov/
 *.sqlite3
 instance/
 
+# Vercel CLI local link metadata
+.vercel/
+
 # IDE / OS
 .idea/
 .vscode/

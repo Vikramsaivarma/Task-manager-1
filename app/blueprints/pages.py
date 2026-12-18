@@ -7,7 +7,7 @@ both surfaces share one business logic and one set of rules.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from functools import wraps
 
@@ -56,28 +56,24 @@ SORT_LABELS = {
 # --------------------------------------------------------------------------- #
 
 
-def _set_access_cookie(response, token: str) -> None:
+def _set_cookie(response, name: str, token: str, lifetime: timedelta) -> None:
     response.set_cookie(
-        ACCESS_COOKIE,
+        name,
         token,
-        max_age=int(current_app.config["JWT_ACCESS_TOKEN_LIFETIME"].total_seconds()),
+        max_age=int(lifetime.total_seconds()),
         httponly=True,
         samesite="Lax",
         secure=request.is_secure,
         path="/",
     )
+
+
+def _set_access_cookie(response, token: str) -> None:
+    _set_cookie(response, ACCESS_COOKIE, token, current_app.config["JWT_ACCESS_TOKEN_LIFETIME"])
 
 
 def _set_refresh_cookie(response, token: str) -> None:
-    response.set_cookie(
-        REFRESH_COOKIE,
-        token,
-        max_age=int(current_app.config["JWT_REFRESH_TOKEN_LIFETIME"].total_seconds()),
-        httponly=True,
-        samesite="Lax",
-        secure=request.is_secure,
-        path="/",
-    )
+    _set_cookie(response, REFRESH_COOKIE, token, current_app.config["JWT_REFRESH_TOKEN_LIFETIME"])
 
 
 def _set_auth_cookies(response, tokens: dict) -> None:
@@ -465,6 +461,8 @@ def task_board():
         board_url=url_for("pages.task_board", **_filter_args(filters)),
         list_url=url_for("pages.task_list", **_filter_args(filters)),
         total=pagination.total,
+        limit=task_service.MAX_PAGE_SIZE,
+        shown=len(pagination.items),
     )
 
 

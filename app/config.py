@@ -5,6 +5,16 @@ from __future__ import annotations
 import os
 from datetime import timedelta
 
+_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    """Read a boolean environment flag; blank/unset falls back to `default`."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in _TRUTHY
+
 
 class BaseConfig:
     """Shared settings for all environments. Secrets come from env vars only."""
@@ -14,12 +24,17 @@ class BaseConfig:
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 
     JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
+    # Werkzeug hasher spec, e.g. "pbkdf2:sha256" or "pbkdf2:sha256:600000".
+    PASSWORD_HASH_METHOD = os.environ.get("PASSWORD_HASH_METHOD", "pbkdf2:sha256")
     JWT_ACCESS_TOKEN_LIFETIME = timedelta(
         minutes=int(os.environ.get("JWT_ACCESS_TOKEN_MINUTES", "15"))
     )
     JWT_REFRESH_TOKEN_LIFETIME = timedelta(days=int(os.environ.get("JWT_REFRESH_TOKEN_DAYS", "7")))
 
     LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
+
+    # Trust X-Forwarded-* headers from one reverse-proxy hop (off in dev/tests).
+    TRUST_PROXY_HEADERS = _env_flag("TRUST_PROXY_HEADERS", False)
 
     # Rate limiting (Flask-Limiter)
     RATELIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
@@ -41,6 +56,17 @@ class BaseConfig:
                 f"Missing required environment variables: {', '.join(missing)}. "
                 "Set them in your .env (see .env.example)."
             )
+        if cls is ProductionConfig:
+            if cls.SECRET_KEY == cls.JWT_SECRET_KEY:
+                raise RuntimeError(
+                    "SECRET_KEY and JWT_SECRET_KEY must be different values (see .env.example)."
+                )
+            database_url = str(cls.SQLALCHEMY_DATABASE_URI or "")
+            if not database_url or database_url.startswith("sqlite"):
+                raise RuntimeError(
+                    "Production requires DATABASE_URL pointing to PostgreSQL "
+                    "(SQLite is development-only; see .env.example)."
+                )
 
 
 class DevelopmentConfig(BaseConfig):
@@ -54,10 +80,14 @@ class TestingConfig(BaseConfig):
     SECRET_KEY = "test-secret-key-0123456789abcdef0123456789abcdef"
     JWT_SECRET_KEY = "test-jwt-secret-key-0123456789abcdef0123456789abcdef"
     AUTH_RATE_LIMIT = "10000 per minute"  # keep normal tests from tripping limits
+    PASSWORD_HASH_METHOD = "pbkdf2:sha256:1000"  # weak work factor: tests run fast
 
 
 class ProductionConfig(BaseConfig):
     DEBUG = False
+    # Production deployments sit behind a proxy or serverless edge (Vercel, nginx).
+    # Set TRUST_PROXY_HEADERS=false only when the app is exposed directly to clients.
+    TRUST_PROXY_HEADERS = _env_flag("TRUST_PROXY_HEADERS", True)
 
 
 CONFIG_MAP = {

@@ -18,12 +18,12 @@
     <form method="post" action="{{ url_for('pages.login', next=next) if next else url_for('pages.login') }}">
       <label class="field">
         <span>Email</span>
-        <input type="email" name="email" value="{{ form.get('email', '') }}"
+        <input type="email" name="email" value="{{ form.get('email', '') }}" maxlength="255"
                placeholder="you@example.com" autocomplete="email" required autofocus>
       </label>
       <label class="field">
         <span>Password</span>
-        <input type="password" name="password" placeholder="••••••••"
+        <input type="password" name="password" placeholder="••••••••" maxlength="128"
                autocomplete="current-password" required>
       </label>
       <button class="btn btn-primary btn-block" type="submit">Log in</button>

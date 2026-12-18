@@ -2,12 +2,27 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 from flask import current_app
+from sqlalchemy.exc import IntegrityError
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.exceptions import ConflictError, InvalidTokenError
 from app.extensions import db
 from app.models import User
+from app.models.user import password_hash_method
 from app.services import token_service
+
+
+@lru_cache(maxsize=4)
+def _dummy_hash(method: str) -> str:
+    return generate_password_hash("timing-equalizer", method=method)
+
+
+def _dummy_password_hash() -> str:
+    """A real-format hash checked when the email is unknown (timing equalizer)."""
+    return _dummy_hash(password_hash_method())
 
 
 def register_user(data: dict) -> User:
@@ -23,14 +38,26 @@ def register_user(data: dict) -> User:
     user = User(username=username, email=email)
     user.set_password(data["password"])
     db.session.add(user)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError as exc:
+        # Concurrent registrations can both pass the checks above; the unique
+        # constraints decide the winner and the loser still gets a clean 409.
+        db.session.rollback()
+        raise ConflictError("Email or username is already registered.") from exc
     return user
 
 
 def authenticate(email: str, password: str) -> User | None:
-    """Return the user if credentials match, otherwise None."""
+    """Return the user if credentials match, otherwise None.
+
+    The hash is always verified (against a dummy hash when the email is unknown)
+    so response timing does not reveal whether an account is registered.
+    """
     user = User.query.filter_by(email=email.strip().lower()).first()
-    if user is None or not user.check_password(password):
+    password_hash = user.password_hash if user is not None else _dummy_password_hash()
+    valid = check_password_hash(password_hash, password)
+    if user is None or not valid:
         return None
     return user
 

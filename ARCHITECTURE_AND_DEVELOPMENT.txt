@@ -3,10 +3,10 @@
 ================================================================================
 Project     : Task Manager API & Web UI
 Repository  : https://github.com/Vikramsaivarma/Task-manager-1
-Version     : 1.0 (after iteration 2 of the spiral development cycle)
+Version     : 1.2 (after iteration 8: Vercel/serverless deployment support)
 Date        : 2026-12-18
 Stack       : Python 3.12 / Flask / SQLAlchemy / PostgreSQL / Jinja2 / JWT
-Status      : Feature-complete backend + server-rendered web UI, 129 tests, 99% coverage
+Status      : Feature-complete backend + server-rendered web UI, 168 tests, 99.9% coverage
 
 CONTENTS
  1. Project overview & goals
@@ -56,7 +56,7 @@ Web UI requirements (added during earlier iterations)
   - Friendly HTML error pages for browsers, standard JSON envelope for the API.
 
 Quality requirements
-  - Tests with >= 80% coverage (currently 129 tests, 99%).
+  - Tests with >= 80% coverage, enforced by the coverage gate (168 tests, 99.9%).
   - Ruff lint + format clean; pre-commit hook available.
   - Dockerfile + docker-compose (web + PostgreSQL 16).
   - Secrets only in environment variables; .env is git-ignored.
@@ -235,7 +235,8 @@ users
   id             INTEGER PK
   username       VARCHAR(80)  NOT NULL UNIQUE INDEX
   email          VARCHAR(255) NOT NULL UNIQUE INDEX   (stored lower-cased)
-  password_hash  VARCHAR(255) NOT NULL                (PBKDF2-SHA256, salted)
+  password_hash  VARCHAR(255) NOT NULL                (PBKDF2-SHA256, salted;
+                                                       hasher spec configurable via PASSWORD_HASH_METHOD)
   created_at     TIMESTAMPTZ  NOT NULL DEFAULT now(UTC)
   updated_at     TIMESTAMPTZ  NOT NULL DEFAULT now(UTC), on update now(UTC)
 
@@ -361,6 +362,8 @@ Tokens
   - Access token lifetime: JWT_ACCESS_TOKEN_MINUTES (default 15).
   - Refresh token lifetime: JWT_REFRESH_TOKEN_DAYS (default 7).
   - decode_token requires exp, iat, sub, type and checks the expected type.
+  - sub must be a positive integer (string or int). A signed token with a missing,
+    non-numeric, zero or negative subject raises InvalidTokenError -> 401 (never 500).
   - Refresh endpoint returns only a new access token (the refresh token is not rotated
     in this version; documented in the roadmap).
 
@@ -374,8 +377,17 @@ API vs Web UI
   - Logout clears both cookies.
 
 Passwords
-  - Werkzeug generate_password_hash(method="pbkdf2:sha256") with a per-password salt.
+  - Werkzeug generate_password_hash(method=password_hash_method()) with a per-password
+    salt. Configured by PASSWORD_HASH_METHOD (default "pbkdf2:sha256"); TestingConfig
+    uses "pbkdf2:sha256:1000" so the suite stays fast while production keeps the strong
+    default work factor.
   - check_password_hash for verification; plain text is never stored, logged or returned.
+  - Login verifies a hash even when the email is unknown: authenticate() checks a cached
+    dummy hash (per hasher method) so response timing does not reveal which emails are
+    registered (user-enumeration mitigation). Even the dummy hash's own password returns
+    None for an unknown email.
+  - register_user catches IntegrityError from the unique constraints (concurrent
+    registrations passing the pre-checks) -> rollback + ConflictError (409).
   - UserSchema never includes password_hash.
 
 Ownership & enumeration
@@ -402,12 +414,26 @@ Secrets
   - BaseConfig.check_required_secrets() raises RuntimeError when SECRET_KEY or
     JWT_SECRET_KEY is missing or starts with a known placeholder ("change-me",
     "replace-with"; plus "dev-only", "test-" when FLASK_ENV=production).
+  - ProductionConfig additionally refuses to start when SECRET_KEY == JWT_SECRET_KEY
+    ("must be different values") and when DATABASE_URL is missing or SQLite
+    ("Production requires DATABASE_URL pointing to PostgreSQL") - serverless and
+    container production filesystems are ephemeral/read-only.
+  - ProxyFix (werkzeug.middleware.proxy_fix): when TRUST_PROXY_HEADERS is on
+    (default in ProductionConfig, off in development/testing), create_app wraps
+    wsgi_app with x_for=1, x_proto=1, x_host=1, x_port=1 so one reverse-proxy hop
+    (Vercel edge, nginx) yields the real scheme (Secure cookies), client IP
+    (rate limiting) and host. Set TRUST_PROXY_HEADERS=false when directly exposed.
 
 OWASP-oriented headers & hardening (current state)
-  - Cookies are HttpOnly + SameSite=Lax (+ Secure behind HTTPS).
-  - Server-side validation on every input; unknown fields rejected.
+  - Every response (pages, API, errors, docs, static) carries:
+    X-Content-Type-Options: nosniff, X-Frame-Options: DENY,
+    Referrer-Policy: strict-origin-when-cross-origin (after_request in create_app).
+  - Cookies are HttpOnly + SameSite=Lax (+ Secure behind HTTPS) via one shared _set_cookie helper.
+  - Server-side validation on every input; unknown fields rejected; JSON bodies must be objects.
+  - JWT subjects validated (see section 9); login timing equalised; registration race -> 409.
   - No raw SQL anywhere (ORM only) -> no SQL injection surface.
   - Jinja2 autoescaping is on (no |safe on user data).
+  - Not yet implemented (see roadmap): Content-Security-Policy, HSTS header, CSRF token fields.
 
 ================================================================================
 10. CONFIGURATION & ENVIRONMENT VARIABLES
@@ -425,7 +451,9 @@ JWT_ACCESS_TOKEN_MINUTES    no        15                       Access token life
 JWT_REFRESH_TOKEN_DAYS      no        7                        Refresh token lifetime
 AUTH_RATE_LIMIT             no        5 per minute             Limit for auth register/login
 RATELIMIT_STORAGE_URI       no        memory://                Limiter storage (Redis in production)
-LOG_LEVEL                   no        INFO                     Logging level
+PASSWORD_HASH_METHOD        no        pbkdf2:sha256            Werkzeug hasher spec (tests: pbkdf2:sha256:1000)
+TRUST_PROXY_HEADERS         no        off (true in production) Trust one hop of X-Forwarded-* via ProxyFix
+LOG_LEVEL                   no        INFO                     Logging level (applied to the Flask logger; unknown -> INFO)
 
 Config classes (app/config.py)
   BaseConfig        shared env-driven defaults + check_required_secrets()
@@ -489,6 +517,10 @@ JavaScript (static/js/app.js)
   - Toast auto-dismiss + close button (progressive enhancement; works without JS).
   - Kanban drag & drop: dragstart/dragover/drop submits a hidden form to /tasks/<id>/move
     with status + next; falls back to the arrow forms when JS is disabled.
+  - Drop polish: dragleave only clears the highlight when the pointer truly leaves the
+    column (column.contains(event.relatedTarget) guard -> no flicker over child elements);
+    dragend clears any lingering .drop-hover; dropping a card back on its own column is a
+    no-op (no pointless POST).
 
 ================================================================================
 13. PROJECT STRUCTURE
@@ -531,12 +563,13 @@ backstudent/
 |   `-- static/
 |       |-- css/style.css
 |       `-- js/app.js
+|-- wsgi.py                      Vercel/WSGI entrypoint: app = create_app(FLASK_ENV or production)
 |-- migrations/                  alembic.ini, env.py, script.py.mako, versions/
 |-- tests/                       pytest suite (see section 15)
 |-- Dockerfile
 |-- docker-compose.yml
 |-- .dockerignore
-|-- pyproject.toml               dependencies, ruff + pytest + coverage settings
+|-- pyproject.toml               dependencies, ruff + pytest + coverage, [tool.vercel] entrypoint
 |-- uv.lock                      pinned dependency lockfile
 |-- .python-version              3.12
 |-- .env.example                 env template (placeholders only)
@@ -630,26 +663,39 @@ Test files
   tests/test_pages.py        web UI: landing, auth pages, dashboard, toggle, edit, delete,
                              quick-add success + bounce, board rendering, move, foreign moves
   tests/test_config.py       get_config resolution, production fail-fast secret checks
+                             (missing/placeholder/reused secret)
   tests/test_edge_cases.py   template filters, 405/500/unhandled error handlers, HTML rate
                              limit toast, service guards (update whitelist, invalid sort),
                              login/register/quick-add/edit validation branches, foreign
                              toggle/delete, overdue=true/false, sort links, pagination ellipsis
+  tests/test_hardening.py    five-check-pass + deployment regressions: JWT subject validation,
+                             timing-safe authenticate, registration IntegrityError -> 409,
+                             security headers, cookie flags, per-param list validation,
+                             non-object JSON bodies, soft delete across all verbs,
+                             page-beyond-end, board truncation note, empty board, auth input
+                             maxlength, static assets, LOG_LEVEL fallback, model repr/no-context
+                             hash method, deleted-user token, ProxyFix wrapping toggle,
+                             wsgi.py entrypoint exposing a Flask app
 
-Latest results (iteration 2)
-  Tests    : 129 passed
-  Coverage : 99% overall (app/__init__.py, blueprints/auth|users|tasks|health,
-             config, exceptions, extensions, http, schemas, auth_service,
-             task_service, token_service at 100%; pages.py 99%; minor misses are
-             __repr__ helpers and one defensive branch)
-  Lint     : ruff check clean; ruff format clean (35 files)
-  Docker   : compose up --build, migrations applied on start, gunicorn 2 workers
+Latest results (iteration 8)
+  Tests    : 168 passed
+  Coverage : 99.91% overall (every module 100% except one defensive branch in pages.py,
+             _user_from_access returning None); gate enforced by [tool.coverage.report]
+             fail_under = 80 in pyproject.toml
+  Lint     : ruff check clean; ruff format clean (37 files)
+  Docker   : compose up --build; db + web healthy (web healthcheck via /api/v1/health);
+             migrations applied on start; gunicorn 2 workers; 19/19 HTTP smoke checks pass
+  Vercel   : wsgi.py + [tool.vercel] entrypoint = "wsgi:app"; verified locally that
+             FLASK_ENV=testing -> app.testing True, .env development -> DEBUG True,
+             FLASK_ENV=production -> DEBUG=False + ProxyFix + trust headers, and
+             production + sqlite DATABASE_URL fails fast with the PostgreSQL error
 
 Quality gates before every push
   [ ] uv run ruff check .        -> no issues
   [ ] uv run ruff format --check . -> no diffs
-  [ ] uv run pytest              -> all green, coverage >= 80%
+  [ ] uv run pytest              -> all green, coverage >= 80% (gate fails the run below 80%)
   [ ] git status                 -> .env / .venv / caches NOT staged
-  [ ] docker compose up -d --build -> /api/v1/health returns {"status":"ok"}
+  [ ] docker compose up -d --build -> docker compose ps shows web + db healthy
 
 ================================================================================
 16. DOCKER & DEPLOYMENT
@@ -668,11 +714,15 @@ Dockerfile (multi-step dependency caching)
   like ruff) on every container start, slowing boots and needing network access.
 
 docker-compose.yml
-  web : builds ., exposes 0.0.0.0:5000 -> 5000, env from .env (required SECRET_KEY,
-        JWT_SECRET_KEY, DATABASE_URL, FLASK_ENV via ${VAR:?} interpolation),
-        depends_on db healthy, restart unless-stopped.
-  db  : postgres:16-alpine, internal network only, named volume pgdata, healthcheck
-        pg_isready; POSTGRES_* variables come from the host environment/.env.
+  web : builds ., restart: unless-stopped, exposes 0.0.0.0:5000 -> 5000, env: FLASK_ENV,
+        SECRET_KEY, JWT_SECRET_KEY (required via ${VAR:?}), local PostgreSQL
+        DATABASE_URL (postgresql+psycopg://task:task@db:5432/taskmanager - the compose
+        stack always uses the bundled db service, not the Supabase URL in .env), JWT
+        lifetimes, AUTH_RATE_LIMIT, RATELIMIT_STORAGE_URI=memory://, LOG_LEVEL;
+        depends_on db healthy; healthcheck: python urllib GET /api/v1/health every 30s
+        (start_period 20s) -> docker compose ps reports healthy.
+  db  : postgres:16-alpine, restart: unless-stopped, internal network only, named volume
+        pgdata, healthcheck pg_isready; dev credentials task/task (local compose only).
   Commands:
     docker compose up -d --build     start/rebuild
     docker compose logs -f web       follow logs (look for gunicorn "Booting worker")
@@ -688,6 +738,36 @@ Production notes
   - Terminate TLS at a reverse proxy and forward X-Forwarded-Proto so cookies get Secure.
   - Keep exactly 2-4 gunicorn workers per small container; tune --workers to CPU.
   - Health probe: GET /api/v1/health.
+
+Vercel / serverless deployment (added in iteration 8)
+  Problem: Vercel's Flask preset requires a module-level `app` at a supported entrypoint
+  (app.py, index.py, server.py, main.py, wsgi.py, asgi.py) and failed with
+  [FLASK_ENTRYPOINT_NOT_FOUND]; the factory-only package had no such symbol (the only
+  candidate Vercel found was tests/conftest.py, a pytest fixture - never use that).
+  Solution:
+    - wsgi.py (repo root): load_dotenv(); app = create_app(FLASK_ENV or "production").
+      On Vercel there is no .env, so unset FLASK_ENV means the hardened production
+      config (fail fast instead of running DEBUG=True).
+    - pyproject.toml: [tool.vercel] entrypoint = "wsgi:app" (explicit, though the root
+      wsgi.py filename is also auto-detected).
+    - ProductionConfig now rejects a missing/SQLite DATABASE_URL: Vercel's filesystem is
+      ephemeral/read-only, so the database must be PostgreSQL (e.g. Supabase session pooler).
+    - ProxyFix in create_app when TRUST_PROXY_HEADERS is on (default true in production):
+      correct scheme/client IP/host behind the Vercel TLS edge -> Secure cookies,
+      per-client rate limiting. Config helper _env_flag() parses 1/true/yes/on.
+    - .gitignore: .vercel/ (CLI link metadata).
+  Vercel project environment variables (Production + Preview):
+    FLASK_ENV=production, SECRET_KEY (48-byte random), JWT_SECRET_KEY (different 48-byte
+    random), DATABASE_URL=postgresql+psycopg://... (Supabase pooler URI, port 5432).
+  Migrations: not run automatically on Vercel; apply once with
+    uv run flask --app wsgi db upgrade
+  against the target database. Static assets under /static are served by the function.
+  Tests: wsgi entrypoint import (FLASK_ENV=testing), ProxyFix wrapping toggle, _env_flag
+  parsing, production SQLite rejection (4 cases), production accepts secrets + Postgres.
+  Local verification: FLASK_ENV=production import -> DEBUG=False, TRUST_PROXY=True,
+  wsgi_app class ProxyFix; sqlite DATABASE_URL -> RuntimeError naming PostgreSQL.
+  Note: Vercel rebuilt the OLD commit (8d8ae26) because the newer changes had not been
+  pushed yet; the fix is pushed on main so Vercel's Git integration picks it up.
 
 Smoke test after deploy (PowerShell + curl.exe)
   curl.exe -s http://127.0.0.1:5000/api/v1/health
@@ -710,7 +790,7 @@ ITERATION 1 - Feature completion and stabilisation
   Stabilisation fixes: multipart/pagination/dashboard rendering issues; secrets moved
   to env vars and placeholder rejection added; tests raised 85 -> 92, coverage ~92%.
 
-ITERATION 2 - Hardening, performance and quality pass (this iteration)
+ITERATION 2 - Hardening, performance and quality pass
   Debug findings
     F1  User.tasks relationship used lazy="selectin": every authenticated request loaded
         the user AND issued an extra query fetching ALL of that user's tasks.
@@ -739,12 +819,121 @@ ITERATION 2 - Hardening, performance and quality pass (this iteration)
     ruff check + format clean; pytest 129 passed at 99% coverage; Docker image rebuilt
     and smoke-tested (login, dashboard, quick-add, board, API health).
 
+ITERATIONS 3-7 - Five focused check passes ("do 5 times checking")
+Each pass followed the same loop: inspect -> fix root causes -> add regression tests ->
+verify with ruff + pytest. Tests grew 129 -> 156, coverage 99% -> 99.91%.
+
+  CHECK PASS 1 - Security & authentication hardening (iteration 3)
+    C1  Forged-but-signed tokens with a non-numeric / missing / zero / negative / boolean
+        sub crashed with 500 (int(payload["sub"]) ValueError in login_required and
+        refresh_access_token). Fix: decode_token validates sub is a positive integer
+        (string or int) and raises InvalidTokenError -> 401 invalid_token. Tests cover
+        six bad subject shapes for access tokens and one for refresh tokens.
+    C2  authenticate() returned immediately when the email was unknown, leaking account
+        existence through response timing. Fix: always run check_password_hash, against a
+        per-hasher-method cached dummy hash for unknown emails.
+    C3  That change made PBKDF2 run for every failed login, slowing the suite past 5 min.
+        Fix (also a product feature): PASSWORD_HASH_METHOD config (default pbkdf2:sha256);
+        TestingConfig uses pbkdf2:sha256:1000. User.set_password reads the method from
+        config via password_hash_method() with a no-app-context fallback.
+    C4  Concurrent registrations could both pass the duplicate pre-checks and one would
+        hit an IntegrityError -> 500. Fix: register_user catches IntegrityError, rolls back
+        and raises ConflictError (409). Test raises IntegrityError from a patched commit.
+    C5  No hardening response headers. Fix: after_request adds X-Content-Type-Options:
+        nosniff, X-Frame-Options: DENY, Referrer-Policy: strict-origin-when-cross-origin
+        on every response (pages, API, errors, docs, static).
+    C6  Duplicate cookie code (_set_access_cookie/_set_refresh_cookie). Fix: single
+        _set_cookie(response, name, token, lifetime) helper; flags unchanged
+        (HttpOnly, SameSite=Lax, Secure when request.is_secure, path=/). New test asserts
+        the flags on both cookies.
+
+  CHECK PASS 2 - API correctness & validation (iteration 4)
+    C7  Non-integer page/per_page always reported details.param="page", even when
+        per_page was the bad one. Fix: parse each param in a loop and raise
+        BadRequestError("<name> must be an integer.", details={"param": name}).
+    C8  _json_body() returned `request.get_json(silent=True) or {}`, so a non-object JSON
+        body (list, string, number, boolean) was silently turned into {} - POST gave a
+        confusing "title required" and PATCH returned 200 as a no-op. Fix: reject
+        non-dict JSON with BadRequestError (400 bad_request); missing/malformed JSON still
+        becomes {} so schemas report 422 validation_error (behaviour pinned by tests).
+    C9  New regression tests: soft-deleted task returns 404 for GET/PATCH/DELETE while the
+        row stays in the DB with deleted_at set; list page beyond the last page returns
+        200 with items=[] and the true total/pages; empty PATCH {} is a 200 no-op.
+
+  CHECK PASS 3 - Web UI, templates & JavaScript (iteration 5)
+    C10 Kanban board template hardcoded "first 100"; now receives limit and shown from
+        the view and renders "Showing the first <shown> of <total> matching tasks." only
+        when total > limit. Test creates 105 tasks and asserts 100 cards + the note.
+    C11 app.js drag & drop: dragleave cleared the highlight whenever the pointer crossed
+        a child element (flicker); dragend left .drop-hover stuck when cancelled; dropping
+        a card back on its own column posted a pointless move. Fixes: relatedTarget guard,
+        dragend cleanup of all columns, same-column no-op. (Arrow buttons remain the
+        no-JS/touch fallback; not exercised by automated tests - no browser runner.)
+    C12 Auth inputs now carry maxlength matching server limits (email 255, password 128).
+    C13 Tests: empty board renders three columns with "Nothing here yet"; auth forms carry
+        the length bounds; static app.js/style.css are served with expected content.
+
+  CHECK PASS 4 - Reliability, config & operations (iteration 6)
+    C14 The documented coverage gate was not actually enforced (pyproject.toml had no
+        fail_under). Fix: [tool.coverage.report] fail_under = 80 -> pytest now fails below
+        the gate ("Required test coverage of 80.0% reached").
+    C15 LOG_LEVEL was defined but never applied. Fix: create_app sets app.logger level
+        from LOG_LEVEL, unknown values fall back to INFO; parametrized test.
+    C16 Production config accepted the same value for SECRET_KEY and JWT_SECRET_KEY.
+        Fix: ProductionConfig.check_required_secrets() raises RuntimeError ("must be
+        different values"); tested.
+    C17 docker-compose lacked the restart policy and web healthcheck the docs described.
+        Fix: restart: unless-stopped on web + db; web healthcheck runs python urllib
+        against /api/v1/health every 30s (start_period 20s). Validated with
+        `docker compose config --quiet`; live stack shows both containers healthy.
+    C18 .env.example said Supabase pooler port 6543; the session pooler used here is 5432.
+        Fixed comment, refreshed stale "(used from Phase 2 on)" wording, documented
+        PASSWORD_HASH_METHOD.
+    C19 Coverage polish: tests for User/Task __repr__, password_hash_method() without an
+        app context, and an access token whose user id no longer exists (security.py last
+        uncovered line -> 100%). Overall coverage 99.91%.
+
+  CHECK PASS 5 - Final verification & release (iteration 7)
+    C20 ruff check + ruff format --check clean (36 files); pytest 156 passed, coverage
+        gate satisfied at 99.91%.
+    C21 Docker image rebuilt (docker compose up -d --build); db and web healthy; gunicorn
+        2 workers booted directly from the pre-built venv (no runtime downloads);
+        /api/v1/health -> {"status":"ok"} within seconds.
+    C22 19/19 HTTP smoke checks passed on the rebuilt stack (register -> dashboard, create,
+        toggle, edit, filter, delete, quick-add, board render + move, logout, redirect
+        guard, API 404 envelope, Swagger UI); live response confirmed the three new
+        security headers.
+    C23 README.md and this document updated with the new findings, counts and config;
+        changes committed and pushed to GitHub main.
+
+ITERATION 8 - Vercel / serverless deployment support
+  Debug finding
+    D1  Vercel build failed: [FLASK_ENTRYPOINT_NOT_FOUND] No Flask entrypoint found in
+        default locations (only potential candidate: tests/conftest.py app fixture).
+        Root cause: create_app() factory with no module-level `app` in a Vercel-recognised
+        entrypoint; Vercel deployed the previous commit 8d8ae26 (unpushed fixes).
+    D2  Even with an entrypoint, a serverless deploy would misbehave: default SQLite
+        DATABASE_URL on an ephemeral/read-only filesystem; unset FLASK_ENV defaulting to
+        development (DEBUG=True); request.is_secure/client IP wrong behind TLS edge.
+  Fixes applied
+    D1  Added wsgi.py (load_dotenv; app = create_app(FLASK_ENV or "production")) and
+        [tool.vercel] entrypoint = "wsgi:app" in pyproject.toml.
+    D2  ProductionConfig.check_required_secrets() now rejects missing/SQLite DATABASE_URL;
+        TRUST_PROXY_HEADERS (default true in production) wraps wsgi_app with ProxyFix
+        (x_for/x_proto/x_host/x_port = 1); _env_flag() helper; .vercel/ git-ignored.
+    D3  Added 12 tests (wsgi entrypoint, ProxyFix toggle, _env_flag parsing, production
+        SQLite rejection) and README + architecture Vercel guides. 168 tests / 99.9%.
+  Verification
+    ruff clean (37 files); pytest 168 passed at 99.91%; Docker rebuilt, db + web healthy,
+    19/19 smoke checks pass; wsgi.py imported under testing/development/production and
+    with a SQLite URL (correct fail-fast error).
+
 Next iterations (candidates)
-  - Iteration 3: CI pipeline (GitHub Actions: ruff + pytest on push), Redis limiter
-    storage option exercised in tests, security headers (CSP, X-Content-Type-Options,
-    X-Frame-Options), CSRF tokens on web forms.
-  - Iteration 4: refresh-token rotation/revocation, password reset + email verification,
-    case-insensitive username uniqueness, task search, tags/labels, bulk actions.
+  - CI pipeline (GitHub Actions: ruff check, ruff format --check, pytest on every push),
+    Content-Security-Policy + HSTS, CSRF token fields on web forms, Redis limiter storage
+    exercised in compose.
+  - Refresh-token rotation/revocation, password reset + email verification, case-insensitive
+    username uniqueness, task search, tags/labels, bulk actions.
 
 ================================================================================
 18. KNOWN LIMITATIONS & ROADMAP
@@ -754,18 +943,28 @@ Current limitations (intentional for this scope)
   - Rate limiter uses in-memory storage by default: per-process counters with multiple
     gunicorn workers (set RATELIMIT_STORAGE_URI to Redis for shared limits).
   - Web forms rely on SameSite=Lax cookies; no explicit CSRF token field yet.
-  - No security headers middleware (CSP, HSTS, X-Frame-Options) yet.
+  - Basic hardening headers are sent (nosniff, X-Frame-Options DENY, Referrer-Policy);
+    CSP and HSTS are not configured yet (need a policy compatible with Google Fonts,
+    inline style attributes and Swagger UI, and TLS termination respectively).
+  - Login timing is equalised with a dummy hash; registration duplicate checks are still
+    check-then-insert with the DB constraint as the final arbiter (race -> clean 409).
   - Username uniqueness is case-sensitive (email is lower-cased and unique).
   - Kanban board shows at most 100 tasks per filter set (noted on the page when more).
   - No email verification, password reset or account deletion endpoints.
   - Single-container deployment; horizontal scaling needs shared limiter storage.
+  - Serverless (Vercel): no automatic migrations in the deploy step (run db upgrade
+    manually), rate limits per function instance with memory:// storage, and /static
+    files go through the function rather than Vercel's CDN (no root public/ folder).
 
 Roadmap (suggested order)
   1. GitHub Actions CI: ruff check, ruff format --check, pytest on every push/PR.
   2. Redis-backed Flask-Limiter storage in production compose.
-  3. Security headers + CSRF protection for HTML forms.
+  3. Content-Security-Policy + HSTS headers (the nosniff/DENY/Referrer-Policy trio is live)
+     and CSRF tokens for HTML forms.
   4. Refresh token rotation with revocation table + "logout everywhere".
   5. Optional features: search, labels, task attachments, due-date reminders.
+  (Done in the five check passes: enforced coverage gate, security headers, JWT subject
+  validation, timing-safe login, registration race handling, compose healthchecks/restarts.)
 
 ================================================================================
 19. MAINTENANCE CHECKLIST

@@ -50,4 +50,11 @@ def decode_token(token: str, expected_type: str) -> dict:
 
     if payload.get("type") != expected_type:
         raise InvalidTokenError("Token has the wrong type.")
+    sub = payload.get("sub")
+    try:
+        valid_sub = isinstance(sub, (str, int)) and not isinstance(sub, bool) and int(sub) >= 1
+    except ValueError:
+        valid_sub = False
+    if not valid_sub:
+        raise InvalidTokenError("Token subject is invalid.")
     return payload

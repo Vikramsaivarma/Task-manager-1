@@ -17,7 +17,13 @@ tasks_bp = Blueprint("tasks", __name__, url_prefix="/api/v1/tasks")
 
 
 def _json_body() -> dict:
-    return request.get_json(silent=True) or {}
+    """Parsed JSON object body; missing/invalid JSON becomes {} for schema errors."""
+    data = request.get_json(silent=True)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise BadRequestError("Request body must be a JSON object.")
+    return data
 
 
 def _parse_list_params() -> dict:
@@ -25,13 +31,15 @@ def _parse_list_params() -> dict:
     args = request.args
     params: dict = {}
 
-    try:
-        params["page"] = int(args.get("page", 1))
-        params["per_page"] = int(args.get("per_page", task_service.DEFAULT_PAGE_SIZE))
-    except ValueError as exc:
-        raise BadRequestError(
-            "page and per_page must be integers.", details={"param": "page"}
-        ) from exc
+    for name, default in (("page", 1), ("per_page", task_service.DEFAULT_PAGE_SIZE)):
+        raw = args.get(name)
+        if raw is None:
+            params[name] = default
+            continue
+        try:
+            params[name] = int(raw)
+        except ValueError as exc:
+            raise BadRequestError(f"{name} must be an integer.", details={"param": name}) from exc
 
     if params["page"] < 1:
         raise BadRequestError("page must be >= 1.", details={"param": "page"})
